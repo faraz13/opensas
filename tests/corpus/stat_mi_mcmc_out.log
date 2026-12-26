@@ -1,0 +1,5 @@
+WARNING: PROC MI: the imputed values are random draws from the OpenSAS generator. They follow the MCMC method but are not the values that SAS draws from the same SEED=.
+NOTE: The data set WORK.IMPUTED has 1200 observations and 5 variables.
+NOTE: The data set WORK.PARAMETERS has 60 observations and 5 variables.
+records=1200 changed=0 empty=0 far=0
+wrong=0

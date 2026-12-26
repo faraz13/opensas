@@ -1,3 +1,4 @@
+NOTE: Convergence criteria met.
 toeph   398.4554
 M 1   22.8750
 M 2   23.8125
@@ -7,6 +8,7 @@ F 1   21.1818
 F 2   22.2273
 F 3   23.1770
 F 4   24.1306
+NOTE: Convergence criteria met.
 arh(1)   412.0042
 M 1   22.8750
 M 2   23.8125
