@@ -12766,7 +12766,8 @@ fn readXlsx(arena: std.mem.Allocator, zip: []const u8, out_name: []const u8, she
         unsupported("PROC IMPORT XLSX: sheet relationship not found");
         return null;
     };
-    const member = try std.fmt.allocPrint(arena, "xl/{s}", .{target});
+    // A Target that starts with "/" is relative to the package root, not to xl/.
+    const member = if (std.mem.startsWith(u8, target, "/")) target[1..] else try std.fmt.allocPrint(arena, "xl/{s}", .{target});
     const sheet_xml = (try zipMember(arena, zip, member)) orelse {
         unsupported("PROC IMPORT XLSX: sheet part not found");
         return null;

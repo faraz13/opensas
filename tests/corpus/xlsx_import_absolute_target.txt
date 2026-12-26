@@ -1,0 +1,4 @@
+name   count
+
+red        3
+blue       5
