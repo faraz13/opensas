@@ -1,10 +1,10 @@
 //! PROC MI declarations, variable roles, observation selection and the
 //! deterministic part of the listing (Model Information, Missing Data
 //! Patterns, SIMPLE statistics, EM maximum likelihood estimates), SAS/STAT
-//! 15.4 physical pp.6425-6431, 6436, 6448-6453. Imputation draws random
-//! numbers and belongs to later MI tickets: every path that would need the
-//! SAS stream, and every listing shape not proven against the SAS reference,
-//! is a D-009 gap (rc 2) raised before any listing text is produced.
+//! 15.4 physical pp.6425-6431, 6436, 6448-6453. The MCMC statement imputes in
+//! mi_mcmc.zig, without a listing. The other imputation methods, and every
+//! listing shape not proven against the SAS reference, are D-009 gaps (rc 2)
+//! raised before any listing text is produced.
 const std = @import("std");
 const proc = @import("../proc.zig");
 const diag = @import("../diag.zig");
@@ -15,6 +15,7 @@ const Value = @import("../value.zig").Value;
 const by = @import("by_groups.zig");
 const lists = @import("variable_lists.zig");
 const io = @import("../io.zig");
+const mcmc = @import("mi_mcmc.zig");
 const A = std.mem.Allocator;
 const eq = std.ascii.eqlIgnoreCase;
 const Out = std.ArrayList(u8);
@@ -41,6 +42,8 @@ pub const Spec = struct {
     em: ?Em = null,
     data_options: bool = false,
     where_statement: bool = false,
+    out: ?[]const u8 = null,
+    mcmc: ?mcmc.Options = null,
 };
 
 fn at(t: []const lex.Token, i: usize, tag: lex.Tag) bool {
@@ -64,8 +67,8 @@ fn oneOf(name: []const u8, list: []const []const u8) bool {
 }
 /// Documented PROC MI statement options (physical pp.6425-6429) owned by
 /// later MI tickets.
-const later_options = [_][]const u8{ "out", "alpha", "mu0", "theta0", "minimum", "maximum", "round", "minmaxiter", "singular" };
-const later_statements = [_][]const u8{ "class", "fcs", "mcmc", "mnar", "monotone", "transform" };
+const later_options = [_][]const u8{ "alpha", "mu0", "theta0", "minimum", "maximum", "round", "minmaxiter", "singular" };
+const later_statements = [_][]const u8{ "class", "fcs", "mnar", "monotone", "transform" };
 const later_em_options = [_][]const u8{ "initial", "outiter" };
 
 fn number(t: []const lex.Token, i: usize) ?f64 {
@@ -121,6 +124,11 @@ pub fn parse(cx: proc.ProcCtx, t: []const lex.Token) diag.Error!Spec {
             if (x != @trunc(x) or x > 2147483647) return invalid(cx, t, j);
             s.seed = @intFromFloat(sign * x);
             i = j + 1;
+        } else if (eq(word, "out") and at(t, i + 1, .eq)) {
+            if (s.out != null) return invalid(cx, t, i);
+            i += 2;
+            s.out = try mcmc.memberName(cx.arena, t, &i) orelse return invalid(cx, t, i);
+            if (at(t, i, .lparen)) return gap(cx, t[i].line, "OUT= data set options are not implemented", .{});
         } else if (oneOf(word, &later_options)) {
             return gap(cx, t[i].line, "option {s} is not implemented", .{word});
         } else return invalid(cx, t, i);
@@ -204,6 +212,9 @@ pub fn parse(cx: proc.ProcCtx, t: []const lex.Token) diag.Error!Spec {
                 } else return invalid(cx, t, j);
             }
             s.em = em_options;
+        } else if (kw(t, i, "mcmc")) {
+            if (s.mcmc != null) return gap(cx, t[i].line, "duplicate MCMC statement policy is not verified", .{});
+            s.mcmc = try mcmc.parse(cx, t[i + 1 .. end]);
         } else if (kw(t, i, "by")) {
             var j = i;
             try bys.read(cx.arena, t, &j);
@@ -833,12 +844,13 @@ fn outemRows(a: A, ds: *Dataset, s: Spec, rep: ?[]const Value, r: EmResult) !voi
 pub fn run(cx: proc.ProcCtx, out: *Out, t: []const lex.Token) diag.Error!void {
     const a = cx.arena;
     const s = try parse(cx, t);
-    // Execution boundary: imputation needs the SAS random number stream.
-    const nimpute = s.nimpute orelse return gap(cx, 0, "imputation is not implemented; only NIMPUTE=0 (descriptive output and EM estimates) is supported", .{});
-    if (nimpute != 0) return gap(cx, 0, "imputation is not implemented; only NIMPUTE=0 (descriptive output and EM estimates) is supported", .{});
+    const nimpute = s.nimpute orelse return gap(cx, 0, "the default of an omitted NIMPUTE= is not implemented; specify NIMPUTE=", .{});
+    if (nimpute != 0 and s.mcmc == null) return gap(cx, 0, "imputation without an MCMC statement is not implemented", .{});
+    if (nimpute == 0 and (s.mcmc != null or s.out != null)) return gap(cx, 0, "OUT= or MCMC with NIMPUTE=0 is not implemented", .{});
     const seed = s.seed orelse return gap(cx, 0, "the clock-generated seed shown when SEED= is omitted cannot be reproduced; specify SEED=", .{});
     if (seed <= 0) return gap(cx, 0, "the clock-generated seed used for SEED<=0 cannot be reproduced", .{});
     const ds = s.input.ds;
+    if (s.mcmc) |options| return mcmc.run(cx, s, options, nimpute, @intCast(seed));
     const slices = try by.checkedSlices(a, ds, s.by_cols, s.by_desc, s.notsorted, cx.diags);
     if (ds.rows.items.len == 0 and s.by_cols.len == 0 and !s.data_options and !io.globalObsActive()) {
         // SAS 9.4: no listing, rc 0, and one of these notes.
@@ -901,4 +913,5 @@ pub fn run(cx: proc.ProcCtx, out: *Out, t: []const lex.Token) diag.Error!void {
 
 test {
     _ = @import("mi_tests.zig");
+    _ = mcmc;
 }

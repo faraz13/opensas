@@ -263,6 +263,7 @@ test {
     _ = @import("stat/multtest.zig");
     _ = @import("stat/mianalyze.zig");
     _ = @import("stat/mi.zig");
+    _ = @import("stat/mi_mcmc.zig");
     _ = @import("stat/stdrate.zig");
     _ = @import("stat/surveymeans.zig");
     _ = @import("stat/surveyreg.zig");
