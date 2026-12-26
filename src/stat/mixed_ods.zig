@@ -14,6 +14,7 @@ const random = @import("mixed_random.zig");
 const input = @import("mixed_input.zig");
 const math = @import("mixed_fit.zig");
 const rendering = @import("mixed_render.zig");
+const info = @import("mixed_info.zig");
 const A = std.mem.Allocator;
 pub const routing = @import("mixed_ods_route.zig");
 fn make(a: A, s: decl.Spec, g: input.Group, name: []const u8) !b.Builder {
@@ -28,6 +29,23 @@ fn send(cx: proc.ProcCtx, name: []const u8, table: *b.Builder) diag.Error!void {
     if (cx.capture) |capture| try capture.publish(cx.arena, cx.diags, name, &table.ds);
 }
 pub fn publish(cx: proc.ProcCtx, s: decl.Spec, m: model.Spec, g: input.Group, x: fixed.Design, z: random.Design, r: random.Spec, f: math.Fit, cov_names: []const []const u8, tests: []const rendering.NamedTest, parameter_search: ?@import("mixed_parms.zig").Result, parameter_spec: ?@import("mixed_parms.zig").Spec) diag.Error!void {
+    return publishAll(cx, s, m, g, x, z, r, f, cov_names, tests, parameter_search, parameter_spec, null);
+}
+/// Tables of a model whose residual covariance is estimated (REPEATED).
+pub fn publishResidual(cx: proc.ProcCtx, s: decl.Spec, m: model.Spec, g: input.Group, x: fixed.Design, z: random.Design, r: random.Spec, f: math.Fit, cov_names: []const []const u8, tests: []const rendering.NamedTest, residual: info.Residual, null_test: ?rendering.LikelihoodRatio) diag.Error!void {
+    try publishAll(cx, s, m, g, x, z, r, f, cov_names, tests, null, null, residual);
+    if (null_test) |lrt| try publishLRT(cx, s, g, lrt);
+}
+fn publishLRT(cx: proc.ProcCtx, s: decl.Spec, g: input.Group, lrt: rendering.LikelihoodRatio) diag.Error!void {
+    if (!(cx.capture orelse return).wants("LRT")) return;
+    var table = try make(cx.arena, s, g, "LRT");
+    try table.num("DF", "8.");
+    try table.num("ChiSquare", "8.2");
+    try table.num("ProbChiSq", "PVALUE6.4");
+    try table.row(&.{ b.n(@floatFromInt(lrt.df)), b.n(lrt.statistic), b.n(lrt.p) });
+    try send(cx, "LRT", &table);
+}
+fn publishAll(cx: proc.ProcCtx, s: decl.Spec, m: model.Spec, g: input.Group, x: fixed.Design, z: random.Design, r: random.Spec, f: math.Fit, cov_names: []const []const u8, tests: []const rendering.NamedTest, parameter_search: ?@import("mixed_parms.zig").Result, parameter_spec: ?@import("mixed_parms.zig").Spec, residual: ?info.Residual) diag.Error!void {
     const c = cx.capture orelse return;
     const a = cx.arena;
     if (!s.options.noinfo and c.wants("ModelInfo")) {
@@ -38,7 +56,11 @@ pub fn publish(cx: proc.ProcCtx, s: decl.Spec, m: model.Spec, g: input.Group, x:
         const ds_name = if (std.mem.indexOfScalar(u8, raw, '.') == null) try std.fmt.allocPrint(a, "WORK.{s}", .{raw}) else raw;
         const labels = [_][]const u8{ "Data Set", "Dependent Variable", "Covariance Structure", "Estimation Method", "Residual Variance Method", "Fixed Effects SE Method", "Degrees of Freedom Method" };
         const texts = [_][]const u8{ ds_name, s.input.ds.columns.items[m.matrix.response].name, if (z.components.len == 0) "Diagonal" else "Variance Components", if (s.options.method == .type3) "Type 3" else "REML", if (s.options.method == .type3) "Factor" else if (parameter_search) |search| if (search.profile) "Profile" else "Parameter" else "Profile", "Model-Based", if (m.options.ddfm == .residual or z.components.len == 0) "Residual" else "Containment" };
-        for (labels, texts) |label, text| try table.row(&.{ b.s(label), b.s(text) });
+        const residual_labels = [_][]const u8{ "Data Set", "Dependent Variable", "Covariance Structure", "Subject Effect", "Estimation Method", "Residual Variance Method", "Fixed Effects SE Method", "Degrees of Freedom Method" };
+        if (residual) |v| {
+            const residual_texts = [_][]const u8{ ds_name, texts[1], v.structure, v.subject, "REML", "None", "Kenward-Roger", "Kenward-Roger" };
+            for (residual_labels, residual_texts) |label, text| try table.row(&.{ b.s(label), b.s(text) });
+        } else for (labels, texts) |label, text| try table.row(&.{ b.s(label), b.s(text) });
         try send(cx, "ModelInfo", &table);
     }
     if (x.matrix.classes.len > 0 and c.wants("ClassLevels")) {
@@ -62,7 +84,7 @@ pub fn publish(cx: proc.ProcCtx, s: decl.Spec, m: model.Spec, g: input.Group, x:
         try table.char("Descr", 64);
         try table.num("Value", "8.");
         const labels = [_][]const u8{ "Covariance Parameters", "Columns in X", "Columns in Z", "Subjects", "Max Obs per Subject" };
-        const values = [_]usize{ z.components.len + 1, x.matrix.p, z.q, z.subject_count, z.max_obs_per_subject };
+        const values = [_]usize{ if (residual) |v| v.parameters else z.components.len + 1, x.matrix.p, z.q, if (residual) |v| v.subjects else z.subject_count, if (residual) |v| v.max_obs else z.max_obs_per_subject };
         for (labels, values) |label, value| try table.row(&.{ b.s(label), b.n(@floatFromInt(value)) });
         try send(cx, "Dimensions", &table);
     }
@@ -100,8 +122,9 @@ pub fn publish(cx: proc.ProcCtx, s: decl.Spec, m: model.Spec, g: input.Group, x:
         for (r.requests) |request| if (request.subject.len > 0 or request.group.len > 0) return proc.failGap(cx.diags, s.line, "PROC MIXED: SUBJECT/GROUP CovParms dataset metadata is not independently verified", .{});
         var table = try make(a, s, g, "CovParms");
         try table.char("CovParm", s.options.namelen);
+        if (residual != null) try table.char("Subject", s.options.namelen);
         try table.num("Estimate", "12.4");
-        for (cov_names, f.variances) |name, value| try table.row(&.{ b.s(name), b.n(value) });
+        for (cov_names, f.variances) |name, value| if (residual) |v| try table.row(&.{ b.s(name), b.s(v.subject), b.n(value) }) else try table.row(&.{ b.s(name), b.n(value) });
         try send(cx, "CovParms", &table);
     }
     if ((f.converged or s.options.method == .type3) and c.wants("FitStatistics")) {
@@ -119,7 +142,7 @@ pub fn publish(cx: proc.ProcCtx, s: decl.Spec, m: model.Spec, g: input.Group, x:
         try table.num("DenDF", "8.");
         try table.num("FValue", "8.2");
         try table.num("ProbF", "PVALUE6.4");
-        for (tests) |test_result| try table.row(&.{ b.s(test_result.name), b.n(@floatFromInt(test_result.num_df)), b.n(@floatFromInt(test_result.den_df)), b.n(test_result.f), b.n(test_result.p) });
+        for (tests) |test_result| try table.row(&.{ b.s(test_result.name), b.n(@floatFromInt(test_result.num_df)), b.n(test_result.den_df), b.n(test_result.f), b.n(test_result.p) });
         try send(cx, "Tests3", &table);
     }
     if (parameter_search) |search| {
@@ -140,14 +163,7 @@ pub fn publish(cx: proc.ProcCtx, s: decl.Spec, m: model.Spec, g: input.Group, x:
             }
             try send(cx, "ParmSearch", &table);
         }
-        if (search.likelihood_ratio) |lrt| if (c.wants("LRT")) {
-            var table = try make(a, s, g, "LRT");
-            try table.num("DF", "8.");
-            try table.num("ChiSquare", "8.2");
-            try table.num("ProbChiSq", "PVALUE6.4");
-            try table.row(&.{ b.n(@floatFromInt(lrt.df)), b.n(lrt.statistic), b.n(lrt.p) });
-            try send(cx, "LRT", &table);
-        };
+        if (search.likelihood_ratio) |lrt| try publishLRT(cx, s, g, lrt);
     }
 }
 test {

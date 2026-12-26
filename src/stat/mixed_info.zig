@@ -5,16 +5,21 @@ const model = @import("mixed_model.zig");
 const fixed = @import("mixed_design.zig");
 const random = @import("mixed_random.zig");
 const input = @import("mixed_input.zig");
+/// Labels and dimensions of a model whose residual covariance is estimated.
+pub const Residual = struct { structure: []const u8, subject: []const u8, parameters: usize, subjects: usize, max_obs: usize };
 pub fn render(a: std.mem.Allocator, out: *std.ArrayList(u8), s: declarations.Spec, m: model.Spec, group: input.Group, x: fixed.Design, z: random.Design) !void {
     return renderRouted(a, out, s, m, group, x, z, null);
 }
 pub fn renderRouted(a: std.mem.Allocator, out: *std.ArrayList(u8), s: declarations.Spec, m: model.Spec, group: input.Group, x: fixed.Design, z: random.Design, route: ?*@import("mixed_ods_route.zig").Router) !void {
+    return renderResidual(a, out, s, m, group, x, z, route, null);
+}
+pub fn renderResidual(a: std.mem.Allocator, out: *std.ArrayList(u8), s: declarations.Spec, m: model.Spec, group: input.Group, x: fixed.Design, z: random.Design, route: ?*@import("mixed_ods_route.zig").Router, residual: ?Residual) !void {
     try out.appendSlice(a, "The Mixed Procedure\n\n");
     if (!s.options.noinfo) {
         const start = out.items.len;
         const raw = try std.ascii.allocUpperString(a, s.input.ds.name);
         const name = if (std.mem.indexOfScalar(u8, raw, '.') == null) try std.fmt.allocPrint(a, "WORK.{s}", .{raw}) else raw;
-        try out.print(a, "Model Information\n\nData Set {s}\nDependent Variable {s}\nCovariance Structure {s}\nEstimation Method {s}\nResidual Variance Method {s}\nFixed Effects SE Method Model-Based\nDegrees of Freedom Method {s}\n\n", .{
+        if (residual) |v| try out.print(a, "Model Information\n\nData Set {s}\nDependent Variable {s}\nCovariance Structure {s}\nSubject Effect {s}\nEstimation Method REML\nResidual Variance Method None\nFixed Effects SE Method Kenward-Roger\nDegrees of Freedom Method Kenward-Roger\n\n", .{ name, s.input.ds.columns.items[m.matrix.response].name, v.structure, v.subject }) else try out.print(a, "Model Information\n\nData Set {s}\nDependent Variable {s}\nCovariance Structure {s}\nEstimation Method {s}\nResidual Variance Method {s}\nFixed Effects SE Method Model-Based\nDegrees of Freedom Method {s}\n\n", .{
             name,
             s.input.ds.columns.items[m.matrix.response].name,
             if (z.components.len == 0) @as([]const u8, "Diagonal") else "Variance Components",
@@ -37,7 +42,7 @@ pub fn renderRouted(a: std.mem.Allocator, out: *std.ArrayList(u8), s: declaratio
     }
     if (!s.options.noinfo) {
         var start = out.items.len;
-        try out.print(a, "Dimensions\n\nCovariance Parameters {d}\nColumns in X {d}\nColumns in Z {d}\nSubjects {d}\nMax Obs per Subject {d}\n\n", .{ z.components.len + 1, x.matrix.p, z.q, z.subject_count, z.max_obs_per_subject });
+        try out.print(a, "Dimensions\n\nCovariance Parameters {d}\nColumns in X {d}\nColumns in Z {d}\nSubjects {d}\nMax Obs per Subject {d}\n\n", .{ if (residual) |v| v.parameters else z.components.len + 1, x.matrix.p, z.q, if (residual) |v| v.subjects else z.subject_count, if (residual) |v| v.max_obs else z.max_obs_per_subject });
         if (route) |r| try r.finish(a, out, start, "Dimensions");
         start = out.items.len;
         try out.print(a, "Number of Observations\n\nNumber of Observations Read {d}\nNumber of Observations Used {d}\nNumber of Observations Not Used {d}\n\n", .{ group.read_count, x.matrix.n, group.read_count - x.matrix.n });

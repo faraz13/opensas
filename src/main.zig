@@ -3432,6 +3432,11 @@ fn runProc(a: std.mem.Allocator, listing_out: *std.ArrayList(u8), lib: *sas.exec
     const out = if (visible) listing_out else &discard;
     const graph_sink = if (native_graphics_session) |graphics| graphics.sink() else null;
     const pcx: sas.proc.ProcCtx = .{ .resolve_fileref = &findFileref, .arena = a, .lib = lib, .diags = diags, .capture = &ods_capture, .listing = &ods_listing, .listing_titles = if (eqi(proc, "freq") or eqi(proc, "contents")) g else null, .univariate_plot_sink = graph_sink, .graphics = if (graph_sink != null) native_graphics_session else null, .graph_title = g.titles[0], .page_titles = g };
+    // Only these procedures publish LS-means data sets. For the others the
+    // request would end as a warning about a data set that SAS creates.
+    if (!eqi(proc, "mixed") and !eqi(proc, "genmod")) for ([_][]const u8{ "LSMeans", "Diffs" }) |name| {
+        if (ods_capture.wants(name)) return sas.proc.failGap(diags, 0, "ODS OUTPUT: unsupported table {s} for PROC {s}", .{ name, proc });
+    };
     if (native_graphics_session) |graphics| graphics.begin();
     // TITLE/FOOTNOTE print with the report procs (a listing), not with SORT or
     // TRANSPOSE (which produce a dataset, no page). Titles atop, footnotes below.

@@ -194,7 +194,7 @@ test "MIXED002 complete original numerical tables and actual iteration listing" 
     var tests: [3]render.NamedTest = undefined;
     for ([_][]const f64{ &gender_l, &family_l, &interaction_l }, [_][]const u8{ "Gender", "Family", "Family*Gender" }, &tests) |l, name, *dest| {
         const result = try mixed.testContrast(a, fitted, l, l.len / 15, 10);
-        dest.* = .{ .name = name, .num_df = result.num_df, .den_df = result.den_df, .f = result.f, .p = result.p };
+        dest.* = .{ .name = name, .num_df = result.num_df, .den_df = @floatFromInt(result.den_df), .f = result.f, .p = result.p };
     }
     var out: std.ArrayList(u8) = .empty;
     try render.render(a, &out, fitted, &.{"Residual"}, &tests, .{});

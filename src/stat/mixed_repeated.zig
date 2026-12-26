@@ -12,7 +12,7 @@ const classes = @import("class_levels.zig");
 const selection = @import("data_selection.zig");
 const identity = @import("mixed_random.zig");
 const eq = std.ascii.eqlIgnoreCase;
-pub const Kind = enum { vc, cs, ar1, un, toep };
+pub const Kind = enum { vc, cs, ar1, un, toep, toeph, arh1 };
 pub fn structureName(kind: Kind) []const u8 {
     return switch (kind) {
         .vc => "VC",
@@ -20,6 +20,8 @@ pub fn structureName(kind: Kind) []const u8 {
         .ar1 => "AR(1)",
         .un => "UN",
         .toep => "TOEP",
+        .toeph => "TOEPH",
+        .arh1 => "ARH(1)",
     };
 }
 pub const Spec = struct {
@@ -47,6 +49,9 @@ pub const Layout = struct {
     group_labels: []const []const u8,
     max_obs_per_subject: usize,
 };
+/// One variance per repeated level, then the correlation of each lag (TOEPH)
+/// or the lag-one correlation (ARH(1)).
+pub const HeterogeneousParameters = struct { variances: []const f64, correlations: []const f64 };
 /// Internal named parameter schema. Only UN's packed lower-triangle ordering
 /// and VC scalar ordering currently form an external PARMS adapter contract.
 /// CS and AR use named quantities to avoid mistaking covariance for correlation.
@@ -56,6 +61,8 @@ pub const Parameters = union(Kind) {
     ar1: struct { rho: f64, variance: f64 },
     un: []const f64,
     toep: []const f64, // diagonal, then successive covariance lags
+    toeph: HeterogeneousParameters,
+    arh1: HeterogeneousParameters,
 };
 pub const Covariance = struct { values: []const f64, n: usize, status: enum { positive_definite, not_positive_definite } };
 fn at(t: []const lex.Token, i: usize, tag: lex.Tag) bool {
@@ -109,8 +116,8 @@ pub fn parse(cx: proc.ProcCtx, ds: *const Dataset, basis: coded.Spec, statements
                 i += 1;
                 const name = t[i].text;
                 i += 1;
-                if (eq(name, "vc") or eq(name, "simple")) s.kind = .vc else if (eq(name, "cs")) s.kind = .cs else if (eq(name, "un")) s.kind = .un else if (eq(name, "toep")) s.kind = .toep else if (eq(name, "ar")) s.kind = .ar1 else {
-                    for ([_][]const u8{ "ante", "arh", "arma", "csh", "fa", "fa0", "fa1", "hf", "lin", "linear", "toeph", "unr", "sp" }) |known| if (eq(name, known)) return proc.failGap(cx.diags, token.line, "PROC MIXED REPEATED: TYPE={s} is not implemented", .{name});
+                if (eq(name, "vc") or eq(name, "simple")) s.kind = .vc else if (eq(name, "cs")) s.kind = .cs else if (eq(name, "un")) s.kind = .un else if (eq(name, "toep")) s.kind = .toep else if (eq(name, "ar")) s.kind = .ar1 else if (eq(name, "toeph")) s.kind = .toeph else if (eq(name, "arh")) s.kind = .arh1 else {
+                    for ([_][]const u8{ "ante", "arma", "csh", "fa", "fa0", "fa1", "hf", "lin", "linear", "unr", "sp" }) |known| if (eq(name, known)) return proc.failGap(cx.diags, token.line, "PROC MIXED REPEATED: TYPE={s} is not implemented", .{name});
                     return bad(cx, t, i - 1);
                 }
                 if (at(t, i, .lparen)) {
@@ -118,10 +125,10 @@ pub fn parse(cx: proc.ProcCtx, ds: *const Dataset, basis: coded.Spec, statements
                     const order = try positiveInteger(cx, t, &i);
                     if (!at(t, i, .rparen)) return bad(cx, t, i);
                     i += 1;
-                    if (s.kind == .ar1) {
-                        if (order != 1) return proc.failGap(cx.diags, token.line, "PROC MIXED REPEATED: only AR(1) covariance is implemented", .{});
-                    } else if (s.kind == .un or s.kind == .toep) s.band = order else return bad(cx, t, i - 1);
-                } else if (s.kind == .ar1) return bad(cx, t, i);
+                    if (s.kind == .ar1 or s.kind == .arh1) {
+                        if (order != 1) return proc.failGap(cx.diags, token.line, "PROC MIXED REPEATED: only order-one autoregressive covariance is implemented", .{});
+                    } else if (s.kind == .un or s.kind == .toep or s.kind == .toeph) s.band = order else return bad(cx, t, i - 1);
+                } else if (s.kind == .ar1 or s.kind == .arh1) return bad(cx, t, i);
                 if (at(t, i, .at)) return proc.failGap(cx.diags, token.line, "PROC MIXED REPEATED: direct product structures are not implemented", .{});
             } else if (eq(token.text, "subject") or eq(token.text, "sub") or eq(token.text, "group") or eq(token.text, "grp")) {
                 const is_subject = eq(token.text, "subject") or eq(token.text, "sub");
@@ -272,6 +279,12 @@ pub fn covariance(cx: proc.ProcCtx, l: Layout, parameters: []const Parameters) d
                 if (v.len != band or !validVariance(v[0])) return error.ExecError;
                 for (v) |value| if (!std.math.isFinite(value)) return error.ExecError;
             },
+            .toeph, .arh1 => |v| {
+                const count = if (l.spec.kind == .toeph) band - 1 else 1;
+                if (v.variances.len != l.dimension or v.correlations.len != count) return error.ExecError;
+                for (v.variances) |value| if (!validVariance(value)) return error.ExecError;
+                for (v.correlations) |value| if (!std.math.isFinite(value) or @abs(value) >= 1) return error.ExecError;
+            },
         }
     }
     const nn = std.math.mul(usize, l.n, l.n) catch return error.ExecError;
@@ -289,6 +302,8 @@ pub fn covariance(cx: proc.ProcCtx, l: Layout, parameters: []const Parameters) d
             .ar1 => |v| v.variance * std.math.pow(f64, v.rho, @floatFromInt(lag)),
             .un => |v| if (unIndex(left, right, band)) |k| v[k] else 0,
             .toep => |v| if (lag < v.len) v[lag] else 0,
+            .toeph => |v| @sqrt(v.variances[left] * v.variances[right]) * (if (lag == 0) 1 else if (lag <= v.correlations.len) v.correlations[lag - 1] else @as(f64, 0)),
+            .arh1 => |v| @sqrt(v.variances[left] * v.variances[right]) * std.math.pow(f64, v.correlations[0], @floatFromInt(lag)),
         };
         matrix[i * l.n + j] = value / (@sqrt(l.weights[i]) * @sqrt(l.weights[j]));
         if (!std.math.isFinite(matrix[i * l.n + j])) return error.ExecError;

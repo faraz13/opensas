@@ -12,7 +12,7 @@ const coded = @import("design_matrix.zig");
 const linear = @import("mixed_contrasts_kernel.zig");
 const comparison = @import("lsmeans_inference.zig");
 const eq = std.ascii.eqlIgnoreCase;
-pub const Request = struct { effect: usize, line: usize = 0, alpha: f64 = 0.05, cl: bool = false, diff: bool = false, adjust: comparison.Adjustment = .none, df: ?f64 = null, singular: f64 = 1e-4 };
+pub const Request = struct { effect: usize, line: usize = 0, alpha: f64 = 0.05, cl: bool = false, diff: bool = false, adjust: comparison.Adjustment = .none, om: bool = false, df: ?f64 = null, singular: f64 = 1e-4 };
 pub const Mean = struct { request: usize, effect: usize, name: []const u8, levels: []const ?usize, coefficients: []const f64, inference: linear.Estimate };
 pub const Difference = struct { request: usize, left: usize, right: usize, inference: linear.Estimate, adjusted_p: ?f64 = null, lower: ?f64 = null, upper: ?f64 = null };
 pub const Result = struct { means: []const Mean, differences: []const Difference, used_classes: []const usize };
@@ -39,6 +39,11 @@ pub fn parse(cx: proc.ProcCtx, m: model.Spec, statements: anytype) diag.Error![]
             i += 1;
             if (eq(name, "cl")) {
                 request.cl = true;
+                continue;
+            }
+            if (eq(name, "om") or eq(name, "obsmargins")) {
+                if (token(t, i, .eq)) return proc.failGap(cx.diags, statement.line, "PROC MIXED: LSMEANS option OM= with a data set is not implemented", .{});
+                request.om = true;
                 continue;
             }
             if (eq(name, "diff") or eq(name, "pdiff")) {
@@ -86,7 +91,7 @@ pub fn parse(cx: proc.ProcCtx, m: model.Spec, statements: anytype) diag.Error![]
                 }
                 continue;
             }
-            for ([_][]const u8{ "at", "bylevel", "corr", "cov", "e", "om", "obsmargins", "slice" }) |known| if (eq(name, known)) return proc.failGap(cx.diags, statement.line, "PROC MIXED: LSMEANS option {s} is not implemented", .{name});
+            for ([_][]const u8{ "at", "bylevel", "corr", "cov", "e", "slice" }) |known| if (eq(name, known)) return proc.failGap(cx.diags, statement.line, "PROC MIXED: LSMEANS option {s} is not implemented", .{name});
             return bad(cx, statement.line, "unknown option");
         }
         for (expanded.items) |effect| {
@@ -116,7 +121,45 @@ fn compatible(target: []const ?usize, column: []const ?usize) bool {
     return true;
 }
 pub const Coefficients = struct { levels: []const ?usize, l: []const f64, name: []const u8 };
+/// Observed margins and covariate means use every row with complete independent
+/// variables, also the rows with a missing response. Those rows are not in X.
+pub fn validateMargins(cx: proc.ProcCtx, m: model.Spec, group: @import("mixed_input.zig").Group, requests: []const Request) diag.Error!void {
+    for (requests) |request| {
+        if (!request.om) continue;
+        for (group.selected.observations) |row| if (row.weight.num != 1) return proc.failGap(cx.diags, request.line, "PROC MIXED: LSMEANS OM with WEIGHT is not implemented", .{});
+        for (group.raw.observations) |row| {
+            if (!row.isMissing(m.matrix.response)) continue;
+            const complete = for (m.required_columns) |ci| {
+                if (ci != m.matrix.response and row.isMissing(ci)) break false;
+            } else true;
+            if (complete) return proc.failGap(cx.diags, request.line, "PROC MIXED: LSMEANS OM with missing response values is not implemented", .{});
+        }
+    }
+}
+/// Share of the observations at the levels of `column` for the CLASS variables
+/// that `target` averages over.
+fn observedShare(x: fixed.Design, target: []const ?usize, column: []const ?usize) f64 {
+    var count: usize = 0;
+    for (0..x.matrix.n) |row| {
+        const same = for (target, column, x.matrix.classes) |t, c, class| {
+            if (t == null and c != null and class.map.row_to_level[row].? != c.?) break false;
+        } else true;
+        if (same) count += 1;
+    }
+    return @as(f64, @floatFromInt(count)) / @as(f64, @floatFromInt(x.matrix.n));
+}
+/// Mean of the continuous part of an effect: each row has its value in one column.
+fn covariateMean(x: fixed.Design, effect_index: ?usize) f64 {
+    var sum: f64 = 0;
+    for (x.matrix.columns, 0..) |column, j| if (column.effect_index == effect_index) {
+        for (0..x.matrix.n) |row| sum += x.matrix.x[row * x.matrix.p + j];
+    };
+    return sum / @as(f64, @floatFromInt(x.matrix.n));
+}
 pub fn coefficients(cx: proc.ProcCtx, m: model.Spec, x: fixed.Design, effect_index: usize) diag.Error![]const Coefficients {
+    return weightedCoefficients(cx, m, x, effect_index, false);
+}
+fn weightedCoefficients(cx: proc.ProcCtx, m: model.Spec, x: fixed.Design, effect_index: usize, om: bool) diag.Error![]const Coefficients {
     var rows: std.ArrayList(Coefficients) = .empty;
     for (m.matrix.effects) |effect| if (effect.nested.len > 0) return proc.failGap(cx.diags, m.line, "PROC MIXED: nested LS-mean population weights are not implemented", .{});
     for (x.matrix.columns) |target| {
@@ -135,50 +178,57 @@ pub fn coefficients(cx: proc.ProcCtx, m: model.Spec, x: fixed.Design, effect_ind
             } else {
                 continuous = true;
             };
-            if (categorical and continuous) return proc.failGap(cx.diags, m.line, "PROC MIXED: covariate-by-CLASS LS-mean construction is not implemented", .{});
+            const scale = if (continuous) covariateMean(x, column.effect_index) else 1;
             if (!categorical) {
-                var sum: f64 = 0;
-                for (0..x.matrix.n) |r| sum += x.matrix.x[r * x.matrix.p + j];
-                l[j] = sum / @as(f64, @floatFromInt(x.matrix.n));
-            } else if (!compatible(target.class_values, column.class_values)) l[j] = 0 else {
+                l[j] = scale;
+            } else if (!compatible(target.class_values, column.class_values)) l[j] = 0 else if (om) {
+                l[j] = scale * observedShare(x, target.class_values, column.class_values);
+            } else {
                 var count: usize = 0;
                 for (x.matrix.columns) |other| if (other.effect_index == column.effect_index and compatible(target.class_values, other.class_values)) {
                     count += 1;
                 };
-                l[j] = 1 / @as(f64, @floatFromInt(count));
+                l[j] = scale / @as(f64, @floatFromInt(count));
             }
         }
         try rows.append(cx.arena, .{ .levels = target.class_values, .l = l, .name = target.effect_name });
     }
     return rows.items;
 }
+fn contrastDF(cx: proc.ProcCtx, fitted: anytype, l: []const f64, request: Request) diag.Error!f64 {
+    if (!@hasDecl(@TypeOf(fitted), "contrastDF")) unreachable;
+    return fitted.contrastDF(cx.arena, l) catch |err| if (err == error.OutOfMemory) error.OutOfMemory else proc.failGap(cx.diags, request.line, "PROC MIXED: LS-means DF boundary is not implemented ({t})", .{err});
+}
 pub fn compute(cx: proc.ProcCtx, m: model.Spec, r: random.Spec, x: fixed.Design, z: random.Design, fitted: anytype, requests: []const Request) diag.Error!Result {
     const j = linear.Joint{ .p = x.matrix.p, .q = 0, .coefficients = fitted.coefficients, .covariance = fitted.covariance, .aliases = fitted.alias_coefficients };
+    // Kenward-Roger DF differ for each estimable function.
+    const rowwise = @hasDecl(@TypeOf(fitted), "contrastDF");
     var means: std.ArrayList(Mean) = .empty;
     var diffs: std.ArrayList(Difference) = .empty;
     const used = try cx.arena.alloc(bool, x.matrix.classes.len);
     @memset(used, false);
     for (requests, 0..) |request, index| {
-        const rows = try coefficients(cx, m, x, request.effect);
+        const rows = try weightedCoefficients(cx, m, x, request.effect, request.om);
         if (request.diff and request.adjust == .tukey and rows.len > 2) return proc.failGap(cx.diags, request.line, "PROC MIXED: Tukey studentized-range inference beyond two LS-means is not implemented", .{});
         if (request.df == null and m.has_repeated and z.components.len == 0 and m.options.ddfm == .default) return proc.failGap(cx.diags, request.line, "PROC MIXED: default between-within LS-means DF is not implemented", .{});
         const df: f64 = if (request.df) |v| v else if (m.options.ddfm == .residual or z.components.len == 0) @floatFromInt(fitted.df_error) else @floatFromInt(try random.containmentDF(cx, r, x.matrix, z, request.effect, x.weights, m.options.singular));
+        if (rowwise and request.adjust != .none) return proc.failGap(cx.diags, request.line, "PROC MIXED: ADJUST= with Kenward-Roger DF is not implemented", .{});
         const start = means.items.len;
         for (rows) |row| {
             for (row.levels, 0..) |level, k| if (level != null) {
                 used[k] = true;
             };
-            const value = linear.estimate(j, row.l, df, request.alpha, .two, request.singular) catch |err| return proc.failGap(cx.diags, request.line, "PROC MIXED: LS-mean numerical boundary is not implemented ({t})", .{err});
+            const value = linear.estimate(j, row.l, if (rowwise and request.df == null) try contrastDF(cx, fitted, row.l, request) else df, request.alpha, .two, request.singular) catch |err| return proc.failGap(cx.diags, request.line, "PROC MIXED: LS-mean numerical boundary is not implemented ({t})", .{err});
             try means.append(cx.arena, .{ .request = index, .effect = request.effect, .name = row.name, .levels = row.levels, .coefficients = row.l, .inference = value });
         }
         if (request.diff) for (rows, 0..) |left, i| for (i + 1..rows.len) |k| {
             const l = try cx.arena.alloc(f64, x.matrix.p);
             for (l, left.l, rows[k].l) |*v, a, b| v.* = a - b;
-            const value = linear.estimate(j, l, df, request.alpha, .two, request.singular) catch |err| return proc.failGap(cx.diags, request.line, "PROC MIXED: LS-mean difference boundary is not implemented ({t})", .{err});
+            const value = linear.estimate(j, l, if (rowwise and request.df == null) try contrastDF(cx, fitted, l, request) else df, request.alpha, .two, request.singular) catch |err| return proc.failGap(cx.diags, request.line, "PROC MIXED: LS-mean difference boundary is not implemented ({t})", .{err});
             var item: Difference = .{ .request = index, .left = start + i, .right = start + k, .inference = value };
             if (value.p) |p| item.adjusted_p = comparison.probability(p, rows.len, request.adjust) catch return proc.failGap(cx.diags, request.line, "PROC MIXED: comparison adjustment is not implemented", .{});
             if (value.estimable and value.se != null and request.cl) {
-                const critical = comparison.critical(df, request.alpha, rows.len, request.adjust) catch return proc.failGap(cx.diags, request.line, "PROC MIXED: adjusted critical value is not implemented", .{});
+                const critical = comparison.critical(value.df, request.alpha, rows.len, request.adjust) catch return proc.failGap(cx.diags, request.line, "PROC MIXED: adjusted critical value is not implemented", .{});
                 item.lower = value.estimate.? - critical * value.se.?;
                 item.upper = value.estimate.? + critical * value.se.?;
             }

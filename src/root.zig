@@ -152,6 +152,10 @@ test {
     _ = @import("stat/mixed_plot_data.zig");
     _ = @import("stat/mixed_plots.zig");
     _ = @import("stat/mixed_repeated.zig");
+    _ = @import("stat/mixed_marginal.zig");
+    _ = @import("stat/mixed_marginal_run.zig");
+    _ = @import("stat/mixed_type3.zig");
+    _ = @import("stat/genmod_lsmeans.zig");
     _ = @import("stat/mixed_fit.zig");
     _ = @import("stat/mixed_info.zig");
     _ = @import("stat/glimmix.zig");

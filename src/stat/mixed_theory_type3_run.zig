@@ -48,7 +48,7 @@ pub fn runRouted(cx: proc.ProcCtx, out: *std.ArrayList(u8), s: declarations.Spec
         const df = if (m.options.ddfm == .residual) gls.df_error else try random.containmentDF(cx, r, x.matrix, z, ei, x.weights, m.options.singular);
         if (df == 0) return proc.failGap(cx.diags, s.line, "PROC MIXED METHOD=TYPE3: zero denominator DF is not implemented", .{});
         const result = math.testContrast(cx.arena, gls, contrast.coefficients, contrast.rows, df) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else proc.failGap(cx.diags, s.line, "PROC MIXED METHOD=TYPE3: nonestimable GLS test ({t})", .{err});
-        try tests.append(cx.arena, .{ .name = contrast.name, .num_df = result.num_df, .den_df = result.den_df, .f = result.f, .p = result.p });
+        try tests.append(cx.arena, .{ .name = contrast.name, .num_df = result.num_df, .den_df = @floatFromInt(result.den_df), .f = result.f, .p = result.p });
     };
     if (s.roles.by.len > 0) try @import("by_groups.zig").appendLine(cx.arena, out, s.input.ds, group.raw.observations[0].cells, s.roles.by);
     try @import("mixed_info.zig").renderRouted(cx.arena, out, s, m, group, x, z, route);

@@ -769,6 +769,9 @@ fn fitAndRender(cx: proc.ProcCtx, out: *Out, s: genmod.Spec, sel: genmod.Selecti
     var marks: ods.Marks = .{};
     const start = out.items.len;
     try render(a, out, s, sel, limits, .{ .full = full, .alias = alias, .reduced = reduced, .fit = f, .lower = lower, .upper = upper, .events = events, .trials = trials, .binary = binary, .lm = lm }, &marks, ods.selecting(cx.listing));
+    const lsmeans = @import("genmod_lsmeans.zig");
+    try lsmeans.run(cx, out, s, sel, full, alias, f, &marks);
+    try lsmeans.publishStatus(cx, s);
     try ods.apply(a, out, start, marks, cx.listing);
     if (binary) |b| {
         try cx.diags.note(0, "{s}", .{b.note});

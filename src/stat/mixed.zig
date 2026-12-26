@@ -37,9 +37,11 @@ pub fn run(cx: proc.ProcCtx, out: *std.ArrayList(u8), tokens: []const lex.Token)
     if (spec.options.method != .reml and spec.options.method != .type3) return proc.failGap(cx.diags, spec.line, "PROC MIXED: model estimation is not implemented for METHOD={s}", .{@tagName(spec.options.method)});
     if ((spec.options.noprofile and parameter_spec == null) or spec.options.alpha_explicit) return proc.failGap(cx.diags, spec.line, "PROC MIXED: unprofiled estimation or covariance-parameter confidence limits are not implemented", .{});
     if (m.options.solution or m.options.cl or m.options.intercept_test or m.options.alpha != 0.05) return proc.failGap(cx.diags, m.line, "PROC MIXED: requested fixed-effect solution or confidence-limit output is not implemented", .{});
+    if (m.options.ddfm == .kenward_roger and residual_spec == null) return proc.failGap(cx.diags, m.line, "PROC MIXED: DDFM=KENWARDROGER without a REPEATED statement is not implemented", .{});
     try @import("mixed_plots.zig").validate(cx, spec, m);
     try @import("mixed_influence_run.zig").validate(cx, spec, m);
     if (spec.options.method == .type3) if (cx.capture) |capture| if (capture.wants("Type3")) return proc.failGap(cx.diags, spec.line, "PROC MIXED: ODS OUTPUT Type3 is not implemented", .{});
+    if (spec.roles.by.len > 0) if (cx.capture) |capture| if (capture.wants("LSMeans") or capture.wants("Diffs")) return proc.failGap(cx.diags, spec.line, "PROC MIXED: ODS OUTPUT LSMeans/Diffs with BY is not implemented", .{});
     if (groups.len == 0) return proc.failGap(cx.diags, spec.line, "PROC MIXED: empty input analysis is not implemented", .{});
     // SLICE with differences or MEANS draws by default
     // (PROC-level PLOTS=NONE does not suppress it).
@@ -49,7 +51,13 @@ pub fn run(cx: proc.ProcCtx, out: *std.ArrayList(u8), tokens: []const lex.Token)
         var route = mixed_ods.routing.Router{ .selection = cx.listing, .prefix = if (spec.roles.by.len > 0) try std.fmt.allocPrint(cx.arena, "Mixed.ByGroup{d}", .{by_index + 1}) else "Mixed", .diags = if (cx.listing != null or cx.capture != null) cx.diags else null };
         if (group.used_count == 0) return proc.failGap(cx.diags, spec.line, "PROC MIXED: fully excluded BY-group analysis is not implemented", .{});
         if (residual_spec) |rs| {
-            _ = try repeated.layout(cx, rs, group.raw, group.selected);
+            const layout = try repeated.layout(cx, rs, group.raw, group.selected);
+            const marginal = @import("mixed_marginal_run.zig");
+            if (marginal.supports(rs.kind, m.options.ddfm)) {
+                try marginal.run(cx, out, spec, m, r, rs, group, layout, &route);
+                if (route.visible == 0) out.shrinkRetainingCapacity(group_start);
+                continue;
+            }
             return proc.failGap(cx.diags, rs.line, "PROC MIXED REPEATED: TYPE={s} residual covariance estimation is not implemented", .{repeated.structureName(rs.kind)});
         }
         const x = try fixed.build(cx, m, group.selected);
@@ -57,6 +65,7 @@ pub fn run(cx: proc.ProcCtx, out: *std.ArrayList(u8), tokens: []const lex.Token)
         if (x.matrix.n != z.n) return proc.failGap(cx.diags, spec.line, "PROC MIXED: fixed/random observation selection differs", .{});
         for (x.matrix.columns) |column| if (column.effect_name.len > spec.options.namelen) return proc.failGap(cx.diags, spec.line, "PROC MIXED: long effect-name presentation is not implemented", .{});
         const lsmean_requests = try @import("mixed_lsmeans.zig").parse(cx, m, spec.statements);
+        try @import("mixed_lsmeans.zig").validateMargins(cx, m, group, lsmean_requests);
         const slice_requests = try @import("mixed_slice.zig").parse(cx, m, spec.statements);
         const lsmestimate_requests = try @import("mixed_lsmestimate.zig").parse(cx, m, spec.statements);
         const inference_requests = try @import("mixed_contrasts.zig").parse(cx, m, z, spec.statements);
@@ -88,7 +97,7 @@ pub fn run(cx: proc.ProcCtx, out: *std.ArrayList(u8), tokens: []const lex.Token)
             const df = if (m.options.ddfm == .residual or z.components.len == 0) fit.df_error else try random.containmentDF(cx, r, x.matrix, z, ei, x.weights, m.options.singular);
             if (df == 0) return proc.failGap(cx.diags, spec.line, "PROC MIXED: zero containment degrees-of-freedom inference is not implemented", .{});
             const tested = math.testContrast(cx.arena, fit, contrast.coefficients, contrast.rows, df) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else proc.failGap(cx.diags, spec.line, "PROC MIXED: fixed-effect test is not implemented for this estimability boundary ({t})", .{err});
-            try tests.append(cx.arena, .{ .name = contrast.name, .num_df = tested.num_df, .den_df = tested.den_df, .f = tested.f, .p = tested.p });
+            try tests.append(cx.arena, .{ .name = contrast.name, .num_df = tested.num_df, .den_df = @floatFromInt(tested.den_df), .f = tested.f, .p = tested.p });
         };
         try mixed_ods.publish(cx, spec, m, group, x, z, r, fit, names, tests.items, parameter_search, parameter_spec);
         route.converged = fit.converged;

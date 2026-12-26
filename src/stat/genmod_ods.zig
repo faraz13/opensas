@@ -10,7 +10,7 @@ const Listing = @import("../ods_listing.zig").Listing;
 const A = std.mem.Allocator;
 const Out = std.ArrayList(u8);
 
-pub const names = [_][]const u8{ "ModelInfo", "NObs", "ClassLevels", "ResponseProfile", "ModelFit", "ConvergenceStatus", "ParameterEstimates", "LagrangeStatistics" };
+pub const names = [_][]const u8{ "ModelInfo", "NObs", "ClassLevels", "ResponseProfile", "ModelFit", "ConvergenceStatus", "ParameterEstimates", "LagrangeStatistics", "LSMeans", "Diffs" };
 
 pub fn known(name: []const u8) bool {
     for (names) |n| if (std.ascii.eqlIgnoreCase(n, name)) return true;

@@ -14,8 +14,10 @@
 //! "Missing Values" line, and the SAS 9.4 rules for repeated declarations,
 //! STRATA without EXACT and empty / no-valid inputs (verified against SAS).
 //!
+//! LSMEANS for the binomial-logit model is in genmod_lsmeans.zig.
+//!
 //! ponytail: every other valid step (other DIST=/LINK=, CLASS designs, FREQ/WEIGHT
-//! with OUTPUT or the binomial model, MODEL options, unfinished OUTPUT keywords and all later statements) still ends in a
+//! with OUTPUT or the binomial model, MODEL options, unfinished OUTPUT keywords and the other later statements) still ends in a
 //! D-009 gap (exit 2) with NOTHING printed, so a GENMOD step can never
 //! silently succeed. `parse` and `prepare` are the parameter object and
 //! selected-observation interface later tickets build on.
@@ -122,6 +124,8 @@ pub const Spec = struct {
     earlier_model: []const usize = &.{},
     /// Statements owned by later GENMOD tickets, by name, in source order.
     later: []const []const u8 = &.{},
+    /// LSMEANS statements, each from its first word to its last option.
+    lsmeans: []const []const lex.Token = &.{},
     /// STAT-COMMON-024: EFFECTPLOT statements in source order.
     effectplots: []const effectplot.Spec = &.{},
     /// OUTPUT statement (p.3555): OUT= member and keyword=name requests in source order.
@@ -491,6 +495,7 @@ pub fn parse(cx: proc.ProcCtx, t: []const lex.Token) diag.Error!Spec {
     var model_options: std.ArrayList([]const u8) = .empty;
     var strata: std.ArrayList(Stratum) = .empty;
     var later: std.ArrayList([]const u8) = .empty;
+    var lsmeans: std.ArrayList([]const lex.Token) = .empty;
     var plots: std.ArrayList(effectplot.Spec) = .empty;
     var strata_missing_all = false;
     var earlier: std.ArrayList(usize) = .empty;
@@ -705,6 +710,7 @@ pub fn parse(cx: proc.ProcCtx, t: []const lex.Token) diag.Error!Spec {
             try plots.append(a, try effectplot.parse(a, cx.diags, t[i..end], &effectplot.genmod_types));
         } else if (oneOf(word, &later_statements)) {
             try later.append(a, try std.ascii.allocLowerString(a, word));
+            if (eq(word, "lsmeans")) try lsmeans.append(a, t[i..end]);
         } else if (eq(word, "format")) {
             var j = i;
             try proc.parseProcFormat(a, t, &j, &formats);
@@ -736,6 +742,7 @@ pub fn parse(cx: proc.ProcCtx, t: []const lex.Token) diag.Error!Spec {
     s.model_options = model_options.items;
     s.strata = strata.items;
     s.later = later.items;
+    s.lsmeans = lsmeans.items;
     s.effectplots = plots.items;
     s.earlier_model = earlier.items;
     if (s.strata.len > 0 and !s.exact) {
@@ -1194,7 +1201,8 @@ pub fn run(cx: proc.ProcCtx, out: *Out, t: []const lex.Token) diag.Error!void {
     format.g_fmt_error = format_error_before;
     // SAS 9.4 (verified, STAT-GENMOD-001): tied ORDER=FREQ levels follow the
     // unstable Shell sort in class_levels (`freq_ties = .shell_formatted`).
-    if (s.later.len > 0) return proc.failGap(cx.diags, l0, "PROC GENMOD: the {s} statement is not implemented", .{s.later[0]});
+    const binomial = if (s.dist) |d| eq(d, "binomial") or eq(d, "bin") or eq(d, "b") else false;
+    for (s.later) |statement| if (!(binomial and eq(statement, "lsmeans"))) return proc.failGap(cx.diags, l0, "PROC GENMOD: the {s} statement is not implemented", .{statement});
     if (s.exact or s.exact_only or s.strata.len > 0) return proc.failGap(cx.diags, l0, "PROC GENMOD: exact analysis is not implemented (STAT-GENMOD-010)", .{});
     // STAT-GENMOD-003: an option outside Table 51.7 is a user error everywhere.
     for (s.model_options) |name| if (logit.modelOption(name) == null)

@@ -17,7 +17,7 @@ pub const Options = struct {
     residual: bool = false,
     influence: ?@import("mixed_influence_run.zig").Options = null,
     intercept_test: bool = false,
-    ddfm: enum { default, residual } = .default,
+    ddfm: enum { default, residual, kenward_roger } = .default,
     singular: f64 = 1e4 * std.math.floatEps(f64),
 };
 pub const Spec = struct {
@@ -201,7 +201,14 @@ fn modelOptions(cx: proc.ProcCtx, t: []const lex.Token, s: *Spec) diag.Error!voi
                 i += 1;
                 continue;
             }
-            for ([_][]const u8{ "contain", "con", "betwithin", "bw", "satterthwaite", "satterth", "sat", "kenwardroger", "kenrog", "kr", "kenwardroger2", "kenrog2", "kr2" }) |name| if (kw(t, i, name)) return proc.failGap(cx.diags, token.line, "PROC MIXED: denominator DF method {s} is not implemented", .{t[i].text});
+            if (kw(t, i, "kenwardroger") or kw(t, i, "kenrog") or kw(t, i, "kr")) {
+                i += 1;
+                // KR(LINEAR) and KR(FIRSTORDER) change the covariance estimate.
+                if (at(t, i, .lparen)) return proc.failGap(cx.diags, token.line, "PROC MIXED: DDFM=KENWARDROGER suboptions are not implemented", .{});
+                s.options.ddfm = .kenward_roger;
+                continue;
+            }
+            for ([_][]const u8{ "contain", "con", "betwithin", "bw", "satterthwaite", "satterth", "sat", "kenwardroger2", "kenrog2", "kr2" }) |name| if (kw(t, i, name)) return proc.failGap(cx.diags, token.line, "PROC MIXED: denominator DF method {s} is not implemented", .{t[i].text});
             return bad(cx, t, i);
         }
         if (eq(token.text, "alpha") or eq(token.text, "singular") or eq(token.text, "htype")) {
@@ -328,7 +335,7 @@ test "STAT-MIXED-003 invalid and unsupported model declarations remain classifie
         .{ .class = "A", .model = "y=unknown", .code = 1 },
         .{ .class = "A", .model = "y=x(B)", .code = 1 },
         .{ .class = "A", .model = "y=A / fullx", .code = 2 },
-        .{ .class = "A", .model = "y=A / ddfm=kr", .code = 2 },
+        .{ .class = "A", .model = "y=A / ddfm=kr2", .code = 2 },
         .{ .class = "A / truncate", .model = "y=A", .code = 2 },
         .{ .class = "A", .model = "y=A / typo", .code = 1 },
         .{ .class = "A", .model = "y=A / alpha=2", .code = 1 },
