@@ -178,6 +178,18 @@ pub const Library = struct {
     readonly_refs: []const []const u8 = &.{},
     /// The run's reporter, so `put` can emit the SAS read-only ERROR. Set by main.
     diags: ?*diag.Diagnostics = null,
+    /// Encryption requested by a DATA-step output, keyed by the canonical
+    /// (WORK-stripped, lowercased) member name. The writer consumes these; the
+    /// credentials are wiped when the intent is replaced or the run ends.
+    output_intents: std.StringHashMapUnmanaged(io.EncryptionIntent) = .empty,
+    /// SHA-256 tags of the keys used to open or create encrypted members.
+    /// A later read must supply the same key. This map holds no raw keys.
+    loaded_encrypted: std.StringHashMapUnmanaged(EncryptedMember) = .empty,
+
+    pub const EncryptedMember = struct {
+        tag: [32]u8,
+        algorithm: @import("sas7bdat.zig").Encryption,
+    };
 
     /// Next DATAn member name (see `datan`).
     pub fn nextDataN(self: *Library) ![]const u8 {
@@ -187,6 +199,110 @@ pub const Library = struct {
 
     pub fn init(arena: std.mem.Allocator) Library {
         return .{ .arena = arena, .names = .empty, .sets = .empty };
+    }
+
+    fn intentKey(self: *Library, name: []const u8) ![]const u8 {
+        return try std.ascii.allocLowerString(self.arena, stripWork(name));
+    }
+
+    /// Record (or clear) the encryption request for a DATA-step output.
+    pub fn setOutputIntent(self: *Library, name: []const u8, intent: ?io.EncryptionIntent) !void {
+        const key = try self.intentKey(name);
+        if (self.output_intents.fetchRemove(key)) |kv| {
+            var old = kv.value;
+            old.deinit();
+        }
+        if (intent) |it| try self.output_intents.put(self.arena, key, it);
+    }
+
+    /// Remove and return the output intent for `name` (the caller owns it).
+    pub fn takeOutputIntent(self: *Library, name: []const u8) !?io.EncryptionIntent {
+        const key = try self.intentKey(name);
+        if (self.output_intents.fetchRemove(key)) |kv| return kv.value;
+        return null;
+    }
+
+    pub fn clearOutputIntent(self: *Library, name: []const u8) void {
+        const key = self.intentKey(name) catch return;
+        if (self.output_intents.fetchRemove(key)) |kv| {
+            var old = kv.value;
+            old.deinit();
+        }
+    }
+
+    pub fn wipeOutputIntents(self: *Library) void {
+        var it = self.output_intents.valueIterator();
+        while (it.next()) |intent| intent.deinit();
+        self.output_intents.clearRetainingCapacity();
+    }
+
+    /// Dictionary queries have no key option. Exclude protected members just
+    /// as we would if those files had never been opened during this run.
+    pub fn dictionaryView(self: *const Library, arena: std.mem.Allocator, comptime kind: enum { tables, columns }) !*Dataset {
+        const build = if (kind == .tables) io.buildVtable else io.buildVcolumn;
+        if (self.loaded_encrypted.count() == 0) return build(arena, self.names.items, self.sets.items);
+        var names: std.ArrayList([]const u8) = .empty;
+        var sets: std.ArrayList(*Dataset) = .empty;
+        for (self.names.items, self.sets.items) |name, ds| {
+            if (self.encryptedMember(name) != null) continue;
+            try names.append(arena, name);
+            try sets.append(arena, ds);
+        }
+        return build(arena, names.items, sets.items);
+    }
+
+    pub fn keyTag(cred: *const @import("sas7bdat.zig").Credential) [32]u8 {
+        var tag: [32]u8 = undefined;
+        std.crypto.hash.sha2.Sha256.hash(cred.slice(), &tag, .{});
+        return tag;
+    }
+
+    /// In-place writers retain the existing mode. Only the current reference
+    /// may supply the credential, including when the member is already loaded.
+    pub fn updateIntent(self: *Library, name: []const u8, opts: []const lex.Token, diags: *diag.Diagnostics) Error!io.EncryptionIntent {
+        const member = self.encryptedMember(name) orelse return .{};
+        if (self.readonlyOut(name)) return self.failReadonly(name);
+        var enc = try io.parseEncryptionOptions(opts, diags, null);
+        errdefer enc.intent.deinit();
+        if (enc.intent.blocked) return error.ExecError;
+        if (enc.saw_encrypt) {
+            diag.markGap();
+            return diags.fail(error.ExecError, 0, "ENCRYPT= cannot change the encryption of {s} in place.", .{name});
+        }
+        if (enc.intent.credential == null or !std.mem.eql(u8, &keyTag(&enc.intent.credential.?), &member.tag))
+            return diags.fail(error.ExecError, 0, "Invalid ENCRYPTKEY value for {s}.DATA.", .{try std.ascii.allocUpperString(self.arena, name)});
+        if (!isWork(name)) {
+            const key = try self.intentKey(name);
+            const dot = std.mem.indexOfScalar(u8, key, '.') orelse return error.ExecError;
+            if (dsfns.librefDir(key[0..dot])) |dir| {
+                if (try io.hasIndex(self.arena, dir, key[dot + 1 ..])) {
+                    diag.markGap();
+                    return diags.fail(error.ExecError, 0, "Cannot update indexed encrypted member {s}: SAS7BNDX updates are not supported.", .{name});
+                }
+            }
+        }
+        enc.intent.algorithm = member.algorithm;
+        return enc.intent;
+    }
+
+    fn isWork(name: []const u8) bool {
+        return std.mem.indexOfScalar(u8, stripWork(name), '.') == null;
+    }
+
+    pub fn setEncryptedMember(self: *Library, name: []const u8, member: EncryptedMember) !void {
+        try self.loaded_encrypted.put(self.arena, try self.intentKey(name), member);
+    }
+
+    pub fn encryptedMember(self: *const Library, name: []const u8) ?EncryptedMember {
+        if (self.loaded_encrypted.count() == 0) return null;
+        const nm = stripWork(name);
+        var buf: [256]u8 = undefined;
+        if (nm.len > buf.len) {
+            var it = self.loaded_encrypted.iterator();
+            while (it.next()) |e| if (std.ascii.eqlIgnoreCase(e.key_ptr.*, nm)) return e.value_ptr.*;
+            return null;
+        }
+        return self.loaded_encrypted.get(std.ascii.lowerString(&buf, nm));
     }
 
     /// True if `name` is a two-level `libref.member` whose libref is read-only.
@@ -280,6 +396,10 @@ pub const Library = struct {
     }
 
     pub fn putInput(self: *Library, name: []const u8, ds: *Dataset) Error!void {
+        // A new member supersedes any pending encryption intent for its old
+        // contents, and any on-disk encrypted identity for a same-named input.
+        self.clearOutputIntent(name);
+        if (self.loaded_encrypted.count() != 0) _ = self.loaded_encrypted.remove(try self.intentKey(name));
         // Replace an existing member: `data x; … data x; …` re-creates x, and
         // MODIFY commits the edited master back over itself. Without this, put
         // appended a duplicate and find (first match) kept returning the stale one.
@@ -729,7 +849,8 @@ pub const Executor = struct {
     diags: *diag.Diagnostics,
     ev: *eval.Evaluator,
     lib: *Library,
-    log: std.ArrayList(u8) = .empty, // `put` output, for the CLI to print
+    log: std.ArrayList(u8) = .empty, // PUT to the log (stderr in the CLI)
+    print_out: std.ArrayList(u8) = .empty, // FILE PRINT, part of the listing
     // GAP-printlayout: FILE PRINT writes listing pages — the TITLE lines
     // (rendered by the caller) open each page.
     print_titles: []const u8 = "",
@@ -973,7 +1094,8 @@ pub const Executor = struct {
     infile: ?ast.Infile = null, // current source's options (or test injection)
     infile_end_var: ?[]const u8 = null, // current source's END= target (FEAT-infileend)
     where_expr: ?*const ast.Expr = null, // `where expr;` — pre-read input filter (GAP-vtabledisk)
-    file: ?ast.File = null, // `file "path" …;` — external `put` destination + DLM=/DSD options
+    file: ?ast.File = null, // the FILE statement in effect in this iteration (PUT destination)
+    ext_file: ?ast.File = null, // the external file written at step end (the last one named)
     file_out: std.ArrayList(u8) = .empty, // buffered FILE output, flushed at step end
 
     pub fn init(arena: std.mem.Allocator, p: *Pdv, d: *diag.Diagnostics, ev: *eval.Evaluator, lib: *Library) Executor {
@@ -1186,6 +1308,9 @@ pub const Executor = struct {
                 if (!self.decl_done[k]) try self.seedWalkDecl(k);
             } else if (dv.late) try self.seedDeclVar(dv);
         }
+
+        // A LENGTH after SET can still change the output width.
+        try self.warnOnNumericNarrowing();
 
         // BUG-speciallistphantom (GH#79): FORMAT/INFORMAT statement and ATTRIB
         // items whose "name" is `_ALL_`/`_NUMERIC_`/`_CHARACTER_` apply to every
@@ -1426,6 +1551,7 @@ pub const Executor = struct {
         };
 
         while (true) {
+            self.file = null; // FILE is executable: each iteration starts at the log
             for (self.pdv.vars.items) |*v| {
                 if (!self.isRetained(v.name)) v.value = missingOf(v.type);
             }
@@ -1605,8 +1731,8 @@ pub const Executor = struct {
         try self.printPageEnd();
         // FILE: flush the buffered `put` output to the external file. A
         // print/log keyword destination (GAP-fileprint) writes NO file — its
-        // PUT output already went to the log via putBuf.
-        if (self.file) |f| if (!f.print_log) if (self.io) |io_| {
+        // PUT output is in `print_out` or `log`.
+        if (self.ext_file) |f| if (self.io) |io_| {
             Io.Dir.cwd().writeFile(io_, .{ .sub_path = f.path, .data = self.file_out.items }) catch |e|
                 return self.diags.fail(error.ExecError, 0, "Cannot write to the external file {s}: {t}.", .{ f.path, e });
         };
@@ -1832,7 +1958,9 @@ pub const Executor = struct {
                     if (inf.end_var) |ev| try self.drops.append(self.arena, ev); // END= var is temporary, like SET end= (FEAT-infileend)
                     if (inf.length_var) |lv| try self.drops.append(self.arena, lv); // LENGTH= var is temporary too
                 },
-                .file => |f| self.file = f,
+                .file => |f| if (!f.print_log) {
+                    self.ext_file = f;
+                },
                 .format => |items| for (items) |it| {
                     // A LABEL statement / ATTRIB label= rides the `.format` node with a
                     // NUL-prefixed fmt (parser sentinel) — route those to the label store.
@@ -2066,8 +2194,6 @@ pub const Executor = struct {
                 };
                 return;
             }
-            if (dv.type == .num and vr.type == .num and dv.len >= 3 and dv.len < 8 and vr.numlen > 0 and vr.numlen != dv.len)
-                self.diags.warn(0, "Multiple lengths were specified for the variable {s} by input data set(s). This may cause truncation of data.", .{dv.name}) catch {};
         };
         try self.seedDeclVar(dv);
     }
@@ -2268,7 +2394,11 @@ pub const Executor = struct {
                 if (decl.type == .char and decl.special == null) {
                     try self.defineCharArrayMembers(decl);
                 } else for (decl.elements) |e| {
-                    _ = try self.pdv.declare(e, decl.type);
+                    const existing = if (self.pdv.indexOf(e)) |id| !self.pdv.vars.items[id].reserved else false;
+                    const id = try self.pdv.declare(e, decl.type);
+                    // Record an explicit 8 too, so a later SET cannot narrow it.
+                    if (!decl.temporary and !existing and decl.num_len >= 3 and decl.num_len <= 8)
+                        self.pdv.vars.items[id].numlen = decl.num_len;
                 }
             },
             // QA tick377 F2: a POINT= lookup's columns are first-mentioned at the
@@ -3212,6 +3342,10 @@ pub const Executor = struct {
         // rejected outright. The options themselves are none of this guard's
         // business — they say WHICH ROWS to update, not WHICH DATA SET.
         const master = splitSourceRef(names[0]);
+        if (self.lib.encryptedMember(master.name) != null) {
+            diag.markGap();
+            return self.diags.fail(error.ExecError, 0, "MODIFY of encrypted member {s} is not supported", .{master.name});
+        }
         if (self.outputNamed(master.name) == null)
             return self.diags.fail(error.ExecError, 0, "MODIFY updates {s} in place, but the DATA statement names {s} — the MODIFY data set must also appear in the DATA statement", .{ master.name, if (self.cur_out) |co| co.name else "no data set" });
         // Row-subsetting on the master — the where=/obs=/firstobs= OPTIONS and
@@ -3729,7 +3863,9 @@ pub const Executor = struct {
         }
         const di = try self.pdv.define(dv.name, dv.type);
         if (dv.type == .char and dv.len > 0) self.pdv.vars.items[di].len = dv.len;
-        if (dv.type == .num and dv.len >= 3 and dv.len < 8) self.pdv.vars.items[di].numlen = dv.len;
+        // An explicit LENGTH 8 restores full precision after a shorter ARRAY
+        // declaration. A declaration without a width must leave it alone.
+        if (dv.type == .num and dv.len >= 3 and dv.len <= 8) self.pdv.vars.items[di].numlen = dv.len;
     }
 
     /// Seed one source dataset's columns into the PDV (define + carry declared
@@ -3767,6 +3903,22 @@ pub const Executor = struct {
         _ = try self.pdv.define("_setobs_", .num);
         const n = self.nobs_total orelse self.physNobs(ds);
         try self.pdv.set("_setobs_", .{ .num = @floatFromInt(n) });
+    }
+
+    /// Warn once per variable, even when several inputs are wider.
+    fn warnOnNumericNarrowing(self: *Executor) Error!void {
+        for (self.pdv.vars.items) |v| {
+            if (v.type != .num or v.numlen == 0) continue;
+            if (v.numlen >= v.widest_num_input) continue;
+
+            if (nameIn(self.by_vars orelse &.{}, v.name)) {
+                try self.diags.warn(0, "Multiple lengths were specified for the BY variable {s} by input data sets and " ++
+                    "LENGTH, FORMAT, INFORMAT, or ATTRIB statements. This might cause unexpected results.", .{v.name});
+            } else {
+                try self.diags.warn(0, "Multiple lengths were specified for the variable {s} by input data set(s). " ++
+                    "This can cause truncation of data.", .{v.name});
+            }
+        }
     }
 
     fn seedColumnsOf(self: *Executor, ds: *Dataset) Error!void {
@@ -3817,18 +3969,10 @@ pub const Executor = struct {
                     self.diags.warn(0, "Multiple lengths were specified for the variable {s} by input data set(s). This may cause truncation of data.", .{c.name}) catch {};
                 }
             };
-            // Same for a NUMERIC source column's declared byte-length (3..7):
-            // carry it into the PDV var's numlen so #46's truncate-on-store
-            // (pdv.truncNum) fires for a SET-inherited length — the 0-row
-            // template idiom carrying SDTM var lengths (GH#59). First source
-            // wins; a same-step LENGTH (seeded earlier) stays.
-            if (c.type == .num) if (c.len) |L| {
-                if (L >= 3 and L < 8 and self.pdv.vars.items[di].numlen == 0) {
-                    self.pdv.vars.items[di].numlen = L;
-                } else if (L >= 3 and L < 8 and self.pdv.vars.items[di].numlen > 0 and L != self.pdv.vars.items[di].numlen) {
-                    self.diags.warn(0, "Multiple lengths were specified for the variable {s} by input data set(s). This may cause truncation of data.", .{c.name}) catch {}; // GH#72 numeric analogue
-                }
-            };
+            const variable = &self.pdv.vars.items[di];
+            if (c.type == .num and variable.type == .num) {
+                variable.noteNumericInput(c.len orelse 8);
+            }
             // carry a source column's label into the step so it survives to
             // this step's output and is visible to VLABEL (BUG-labelspersist).
             // FIRST source wins (BUG-setlabellastwins) — the same rule as
@@ -5472,9 +5616,9 @@ pub const Executor = struct {
         // step (BUG-xptcreat-novtable).
         const view: ?*Dataset =
             if (std.ascii.eqlIgnoreCase(base, "sashelp.vtable"))
-                try io.buildVtable(self.arena, self.lib.names.items, self.lib.sets.items)
+                try self.lib.dictionaryView(self.arena, .tables)
             else if (std.ascii.eqlIgnoreCase(base, "sashelp.vcolumn"))
-                try io.buildVcolumn(self.arena, self.lib.names.items, self.lib.sets.items)
+                try self.lib.dictionaryView(self.arena, .columns)
             else
                 null;
         if (view) |vt| {
@@ -5488,6 +5632,9 @@ pub const Executor = struct {
             return self.stampPhys(try self.finishResolve(vt, toks, where_first, srcobs), phys);
         }
         if (ref0.opts.len == 0) {
+            // SET prefixes and numbered ranges expand after the input scan.
+            if (self.lib.encryptedMember(name) != null)
+                return self.diags.fail(error.ExecError, 0, "ENCRYPTKEY required for {s}.", .{name});
             const ds = self.lib.find(name) orelse return null;
             // No per-dataset options: the global `options obs=/firstobs=` still
             // bound the read (BUG-globalobs). Slice a COPY — the library dataset
@@ -6286,7 +6433,8 @@ pub const Executor = struct {
             },
             // declaratives and top-level driver readers: consumed by `scan` /
             // loadNext, inert when reached in statement order.
-            .drop, .length_pos, .keep, .rename, .retain, .by, .array, .datalines, .format, .informat, .file => {},
+            .drop, .length_pos, .keep, .rename, .retain, .by, .array, .datalines, .format, .informat => {},
+            .file => |f| self.file = f,
         }
         return .normal;
     }
@@ -6393,6 +6541,18 @@ pub const Executor = struct {
                 else => arg,
             };
             c.args = resolved;
+        }
+        if (eqi(c.name, "set")) {
+            if (c.args.len != 1) return self.diags.fail(error.ExecError, 0, "CALL SET requires one data set id.", .{});
+            const id = toF64(try self.ev.eval(&c.args[0]));
+            const key: u64 = @bitCast(id);
+            const alloc = self.ev.state_arena orelse self.ev.arena;
+            if (!self.ev.set_links.contains(key)) {
+                const links = try dsfns.setLinks(alloc, id, self.pdv) orelse
+                    return self.diags.fail(error.ExecError, 0, "CALL SET requires an open data set.", .{});
+                try self.ev.set_links.put(alloc, key, links);
+            }
+            return;
         }
         if (std.ascii.eqlIgnoreCase(c.name, "missing")) {
             for (c.args) |*argp| switch (argp.*) {
@@ -7125,29 +7285,51 @@ pub const Executor = struct {
         }
         const s0 = try self.callArgStr(c.args[0]);
         const nf = toF64(try self.ev.eval(&c.args[1]));
+        // Evaluate the arguments even on an invalid count. A delimiter
+        // such as LAG(sep) must advance its queue on every call.
+        const default: []const u8 = if (scanq) fns.scanq_delims else fns.word_delims;
+        const list = if (c.args.len >= 5) try self.callArgStr(c.args[4]) else default;
+        const mods = if (scanq) "q" else if (c.args.len >= 6) try self.callArgStr(c.args[5]) else "";
+        const routine = if (scanq) "SCANQ" else "SCAN";
+        const spec_opt = try fns.wordSpec(self.ev, routine, list, mods);
         var pos: f64 = 0;
         var len: f64 = 0;
-        if (!std.math.isNan(nf) and @abs(nf) < 1e15) {
-            const default: []const u8 = if (scanq) fns.scanq_delims else fns.word_delims;
-            const list = if (c.args.len >= 5) try self.callArgStr(c.args[4]) else default;
-            const mods = if (scanq) "q" else if (c.args.len >= 6) try self.callArgStr(c.args[5]) else "";
-            // null → a gap, already reported; leave 0/0
-            if (try fns.wordSpec(self.ev, if (scanq) "SCANQ" else "SCAN", list, mods)) |spec| {
-                const s = if (spec.trim) std.mem.trimEnd(u8, s0, " ") else s0;
-                const n: i64 = @intFromFloat(@trunc(nf));
-                if (try fns.nthWord(self.arena, s, &spec, n)) |word| {
-                    var w = word;
-                    if (spec.strip) {
-                        const t2 = std.mem.trim(u8, w, " ");
-                        w = if (t2.len == 0) w[0..0] else t2;
-                    }
-                    pos = @floatFromInt(@intFromPtr(w.ptr) - @intFromPtr(s.ptr) + 1);
-                    len = @floatFromInt(w.len);
+        var write_vars = true;
+        // SAS 9.4 accepts signed 32-bit word counts. SCANQ also accepts
+        // zero and returns the same 0/0 as a word past the end.
+        const outside = nf < std.math.minInt(i32) or nf > std.math.maxInt(i32);
+        if (outside or !std.math.isFinite(nf) or nf != @trunc(nf) or (!scanq and nf == 0)) {
+            if (outside)
+                try self.diags.note(0, "Invalid argument to function {s}.", .{routine})
+            else
+                try self.diags.note(0, "Argument 2 to function {s} is invalid.", .{routine});
+            try self.ev.setError();
+            // SAS leaves position and length unchanged when the count is
+            // outside the signed 32-bit range; the other invalid counts set
+            // both to missing.
+            if (outside) {
+                write_vars = false;
+            } else {
+                pos = Value.missing.num;
+                len = Value.missing.num;
+            }
+        } else if (spec_opt) |spec| {
+            const s = if (spec.trim) std.mem.trimEnd(u8, s0, " ") else s0;
+            const n: i64 = @intFromFloat(nf);
+            if (try fns.nthWord(self.arena, s, &spec, n)) |word| {
+                var w = word;
+                if (spec.strip) {
+                    const t2 = std.mem.trim(u8, w, " ");
+                    w = if (t2.len == 0) w[0..0] else t2;
                 }
+                pos = @floatFromInt(@intFromPtr(w.ptr) - @intFromPtr(s.ptr) + 1);
+                len = @floatFromInt(w.len);
             }
         }
-        if (c.args[2] == .variable) try self.pdv.set(c.args[2].variable, .{ .num = pos });
-        if (c.args[3] == .variable) try self.pdv.set(c.args[3].variable, .{ .num = len });
+        if (write_vars) {
+            if (c.args[2] == .variable) try self.pdv.set(c.args[2].variable, .{ .num = pos });
+            if (c.args[3] == .variable) try self.pdv.set(c.args[3].variable, .{ .num = len });
+        }
     }
 
     /// CALL CATS/CATT(result, item …): append the stripped (CATS) / trailing-
@@ -8248,13 +8430,20 @@ pub const Executor = struct {
         // SAS .output() writes ONLY the DEFINEDATA variables; a key is written only
         // when it is also defined as data (BUG-hashoutputkeys) — keys are not dumped
         // automatically (a documented gotcha: add the key to defineData to keep it).
-        for (h.datas.items, 0..) |d, j| _ = try ds.addColumn(d, self.hashOutColType(first, d, j));
+        for (h.datas.items, 0..) |d, j| {
+            const ty = self.hashOutColType(first, d, j);
+            _ = try ds.addColumn(d, ty);
+            if (ty != .num) continue;
+            const slot = self.pdv.indexOf(d) orelse continue;
+            const width = self.pdv.vars.items[slot].numlen;
+            if (width >= 3 and width < 8) ds.setLen(d, width);
+        }
         for (h.entries.items) |e| {
             const cells = try self.arena.alloc(Value, h.datas.items.len);
             for (cells) |*c| c.* = Value.missing; // never read an uninitialized cell, matching hashFind/hashIterMove's `i < len` guard
             for (e.datavals, 0..) |v, i| {
                 if (i >= cells.len) break;
-                cells[i] = v;
+                cells[i] = Pdv.storedValue(v, ds.columns.items[i].len);
             }
             try ds.appendRow(cells);
         }
@@ -8492,7 +8681,12 @@ pub const Executor = struct {
     /// external-file destination and its column pointer are set aside for the
     /// statement and restored afterwards.
     fn runPut(self: *Executor, items: []const ast.PutItem) Error!void {
-        if (items.len == 0 or items[0] != .to_log) return self.runPutBody(items);
+        if (items.len == 0 or items[0] != .to_log) {
+            // A held line belongs to its destination: writing elsewhere ends it,
+            // so its column pointer never carries into another buffer.
+            if (self.put_held) |b| if (b != self.putBuf()) try self.releasePutHold();
+            return self.runPutBody(items);
+        }
         const saved_file = self.file;
         const saved_cursor = self.put_cursor;
         self.file = null;
@@ -8936,13 +9130,14 @@ pub const Executor = struct {
         return null;
     }
 
-    /// Where `put` writes: the external FILE buffer when a `file "path";` is in
-    /// effect, otherwise the SAS log (the CLI's stdout). `file print;`/`file log;`
-    /// (GAP-fileprint) target the log too — opensas has one stdout stream for
-    /// both listing and log (main.zig), so both keywords route there.
+    /// Where `put` writes: the listing under `file print;`, the external FILE
+    /// buffer under `file "path";`, otherwise the SAS log (D-037).
     fn putBuf(self: *Executor) *std.ArrayList(u8) {
         if (self.put_redirect) |b| return b;
-        if (self.file) |f| return if (f.print_log) &self.log else &self.file_out;
+        if (self.file) |f| {
+            if (!f.print_log) return &self.file_out;
+            if (eqi(f.path, "print")) return &self.print_out;
+        }
         return &self.log;
     }
 
@@ -8956,9 +9151,7 @@ pub const Executor = struct {
     /// GAP-printlayout: the first PUT to FILE PRINT in a step, and the first
     /// after `put _page_;`, opens a listing page: the current TITLE lines come
     /// first unless FILE PRINT NOTITLES (SAS 9.4: each DATA step writing to
-    /// FILE PRINT starts a page). ponytail: a page opened in the middle of a
-    /// held output line (`put 'a' @;` to the log, then FILE PRINT) gets no
-    /// titles.
+    /// FILE PRINT starts a page).
     fn printPageStart(self: *Executor) Error!void {
         const f = self.filePrint() orelse return;
         if (self.print_page_open) return;
@@ -9480,7 +9673,7 @@ pub const Executor = struct {
     /// modify invty.stock;` (printed p.260 Example 8) writes two BRAND-NEW data
     /// sets alongside it, and those take the ordinary full-PDV schema — hence the
     /// per-output test rather than a step-wide flag.
-    fn modifyFrozenMaster(self: *Executor, out: *Dataset) ?*Dataset {
+    pub fn modifyFrozenMaster(self: *Executor, out: *Dataset) ?*Dataset {
         const names = self.modify_names orelse return null;
         if (names.len == 0) return null;
         // BUG-modifymasteroptname: the same split the output guard needs. Without
@@ -9884,32 +10077,17 @@ pub const Executor = struct {
         return out;
     }
 
-    /// SET+BY: truncate a raw BY tuple in place to the PDV storage width so
-    /// last./the sortedness check compare the SAME value first./PDV do — char
-    /// LENGTH and numeric LENGTH<8 byte-truncation (GH#46). Twin of MERGE's
-    /// byTupleInto/by_len (BUG-mergebyvarlen): without it a value differing only
-    /// past the declared length splits a spurious group (wrong last.) or trips a
-    /// spurious "not properly sorted" ERROR when the raw order inverts inside a
-    /// truncated group (BUG-setbyvarlen). `bys[j]` aligns positionally with the
-    /// BY columns / tuple slot.
+    /// A character BY key is shortened when read into the PDV. Numeric
+    /// keys keep their source precision until a new observation is written.
     fn truncBySet(self: *const Executor, tup: []Value) void {
         const bys = self.by_vars orelse return;
         for (bys, 0..) |bv, j| {
             if (j >= tup.len) break;
             const vi = self.pdv.indexOf(bv) orelse continue;
             const vr = self.pdv.vars.items[vi];
-            switch (tup[j]) {
-                .str => |s| if (vr.type == .char and vr.len > 0 and s.len > vr.len) {
-                    tup[j] = .{ .str = s[0..vr.len] };
-                },
-                // ponytail: mirrors pdv.setAt's GH#46 high-N-byte mask; kept local
-                // (3 lines) so the fix stays in exec.zig — pdv.truncNum is the
-                // source of truth if this ever needs to change.
-                .num => |x| if (vr.type == .num and vr.numlen >= 3 and vr.numlen < 8 and std.math.isFinite(x)) {
-                    const shift: u6 = @intCast(8 * (8 - vr.numlen));
-                    tup[j] = .{ .num = @bitCast(@as(u64, @bitCast(x)) & (~@as(u64, 0) << shift)) };
-                },
-            }
+            if (vr.type != .char or vr.len == 0 or tup[j] != .str) continue;
+            const text = tup[j].str;
+            if (text.len > vr.len) tup[j] = .{ .str = text[0..vr.len] };
         }
     }
 

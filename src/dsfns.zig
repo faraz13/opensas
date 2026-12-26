@@ -213,6 +213,16 @@ pub fn onDisk(name: []const u8) bool {
     return diskPath(name) != null;
 }
 
+/// PROC DATASETS can name an unqualified BASE= under LIB= without
+/// loading it. Never let that turn an encrypted file into a new plain base.
+pub fn encryptedOnDisk(name: []const u8) bool {
+    const path = diskPath(name) orelse return false;
+    if (!sio.endsWithIgnoreCase(path, ".sas7bdat")) return false;
+    const bytes = sio.readFileRaw(std.heap.page_allocator, path) orelse return true;
+    defer std.heap.page_allocator.free(bytes);
+    return (@import("sas7bdat.zig").detectEncryption(bytes) catch return true) != .none;
+}
+
 /// OPEN(member): a positive dsid, or 0 if the table does not exist. A member
 /// that lives only on disk under a bound libref (never SET) is lazy-loaded
 /// (GAP-opendisk). ponytail: the load cache is per run (cleared on rebind);
@@ -223,6 +233,7 @@ pub fn open(name: []const u8) f64 {
     // only data set option honoured here (SAS 9.4 run: ATTRC TYPE then reads
     // COV); the dsid sees a shallow copy whose type is the override.
     if (typeOverride(name)) |ov| {
+        if (bound) |lib| if (lib.encryptedMember(ov.member) != null) return 0;
         const src = find(ov.member) orelse loadFromDisk(ov.member) orelse return 0;
         const copy = arena().create(Dataset) catch return 0;
         copy.* = src.*;
@@ -230,6 +241,8 @@ pub fn open(name: []const u8) f64 {
         opens.append(arena(), .{ .ds = copy }) catch return 0;
         return @floatFromInt(opens.items.len);
     }
+    // OPEN has no authenticated credential here, even after a keyed SET.
+    if (bound) |lib| if (lib.encryptedMember(name) != null) return 0;
     const ds = find(name) orelse loadFromDisk(name) orelse return 0;
     opens.append(arena(), .{ .ds = ds }) catch return 0;
     return @floatFromInt(opens.items.len);
@@ -304,6 +317,38 @@ pub fn attrc(dsid: f64, attr: []const u8) []const u8 {
 pub fn varnum(dsid: f64, name: []const u8) f64 {
     const o = entry(dsid) orelse return 0;
     return if (o.ds.indexOf(name)) |ix| @floatFromInt(ix + 1) else 0;
+}
+
+const Pdv = @import("pdv.zig").Pdv;
+const SetLink = struct { col_idx: usize, slot: usize };
+pub const SetBinding = union(enum) {
+    links: []const SetLink,
+    failure: []const u8,
+};
+
+/// Validate every column before copying anything. FETCH reports the first
+/// failure via SYSMSG() unless NOSET skips the transfer.
+pub fn setLinks(a: std.mem.Allocator, dsid: f64, pdv: *const Pdv) !?SetBinding {
+    const o = entry(dsid) orelse return null;
+    var links: std.ArrayList(SetLink) = .empty;
+    for (o.ds.columns.items, 0..) |c, i| {
+        const slot = pdv.indexOf(c.name) orelse return .{
+            .failure = try std.fmt.allocPrint(a, "ERROR: ERROR: DATA step variable {s} not defined..", .{c.name}),
+        };
+        const v = pdv.vars.items[slot];
+        // SAS 9.4 reports a type mismatch for a slot reserved by LABEL alone.
+        if (v.reserved or v.type != c.type) return .{ .failure = "ERROR: ERROR: Incompatible variable types.." };
+        try links.append(a, .{ .col_idx = i, .slot = slot });
+    }
+    return .{ .links = try links.toOwnedSlice(a) };
+}
+
+/// The source dataset outlives the step. Like a SET read, let the PDV
+/// handle character truncation and keep numeric values at full precision.
+pub fn copyLinked(dsid: f64, pdv: *Pdv, links: []const SetLink) !void {
+    const o = entry(dsid) orelse return;
+    const row = o.row orelse return;
+    for (links) |link| try pdv.setAt(link.slot, row[link.col_idx]);
 }
 
 /// FETCH(dsid): read the next observation into the current row. 0 on success,
