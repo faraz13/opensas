@@ -2894,7 +2894,7 @@ fn applyWhere(a: std.mem.Allocator, ds: *Dataset, opt_toks: []const lex.Token, r
         // WHERE-context truthiness (Language Reference: Concepts p.216): a bare char var means
         // non-blank — whereTruthy, NOT the IF rule (BUG-wherebarechar).
         if ((try ev.eval(cond)).whereTruthy()) {
-            try kept.append(a, row);
+            try kept.append(ds.row_arena orelse a, row);
             if (obs_out) |t| try kept_obs.append(a, if (t.*) |l| l[ri] else ri + 1);
         }
     }
@@ -2995,8 +2995,9 @@ fn filterColumns(a: std.mem.Allocator, ds: *Dataset, mask: []const bool) !void {
     var kept: std.ArrayList(usize) = .empty;
     for (mask, 0..) |m, ci| if (m) try kept.append(a, ci);
 
+    const rows_a = ds.row_arena orelse a;
     for (ds.rows.items, 0..) |row, r| {
-        const nr = try a.alloc(Value, kept.items.len);
+        const nr = try rows_a.alloc(Value, kept.items.len);
         for (kept.items, 0..) |ci, k| nr[k] = row[ci];
         ds.rows.items[r] = nr;
     }

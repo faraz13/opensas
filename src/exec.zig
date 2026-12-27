@@ -4977,7 +4977,7 @@ pub const Executor = struct {
             const by_changed = if (sd.prev_by) |pb| self.cmpBy(tup, pb, false) != .eq else false;
             if (sd.last_contrib != pick or by_changed) self.resetSetVars(sd);
             sd.last_contrib = pick;
-            sd.prev_by = tup;
+            try self.keepTuple(&sd.prev_by, tup);
             try io.loadRow(self.pdv, sd.dss[pick], sd.cursors[pick], sd.slots[pick]);
             try self.stampObs(sd.dss[pick]);
             sd.cursors[pick] += 1;
@@ -5292,7 +5292,7 @@ pub const Executor = struct {
         // first.<by k> turns on from the level where this group's key first
         // differs from the previous group's (BUG-updatefirstlast, as mergeNext).
         const first_level = if (u.prev_g) |pg| changeLevel(gkey, pg) else 0;
-        u.prev_g = gkey;
+        try self.keepTuple(&u.prev_g, gkey);
 
         if (use_master) {
             try io.loadRow(self.pdv, u.master, u.mi, u.m_slots);
@@ -5490,7 +5490,7 @@ pub const Executor = struct {
             }
         }
         md.prev_match = found != null;
-        md.prev_key = tt;
+        try self.keepTuple(&md.prev_key, tt);
         md.ti += 1;
         return true;
     }
@@ -5887,8 +5887,8 @@ pub const Executor = struct {
             if (!any) return false;
 
             // group key G = the smallest BY tuple among sources still holding rows
-            const g = try self.arena.alloc(Value, nby);
-            const tmp = try self.arena.alloc(Value, nby);
+            const g = try self.ev.arena.alloc(Value, nby);
+            const tmp = try self.ev.arena.alloc(Value, nby);
             var have_g = false;
             for (md.dss, 0..) |ds, d| {
                 if (md.cur[d] >= ds.rowCount()) continue;
@@ -5912,7 +5912,7 @@ pub const Executor = struct {
             // first.<by k> turns on from the level where this group's key first
             // differs from the previous group's (BUG-mergefirstlast).
             md.first_level = if (md.prev_g) |pg| changeLevel(g, pg) else 0;
-            md.prev_g = g;
+            try self.keepTuple(&md.prev_g, g);
 
             var iters: usize = 0;
             for (md.dss, 0..) |ds, d| {
@@ -5934,7 +5934,7 @@ pub const Executor = struct {
             // last.<by k> turns on from the level where the NEXT group's key (the
             // smallest tuple just past each source's current group) differs; no
             // next group → every level (BUG-mergefirstlast).
-            const nxt = try self.arena.alloc(Value, nby);
+            const nxt = try self.ev.arena.alloc(Value, nby);
             var have_n = false;
             for (md.dss, 0..) |ds, d| {
                 const r = md.group_start[d] + md.group_count[d];
@@ -8176,7 +8176,8 @@ pub const Executor = struct {
     }
 
     /// Collect the `key:`/`data:` argument values (or the current PDV values of
-    /// the key/data variables when the explicit form is not used).
+    /// the key/data variables when the explicit form is not used). The list is
+    /// good for this iteration; an entry stores its own copy (dupeVals).
     fn collectArgs(self: *Executor, h: *const HashObject, vars: []const []const u8, args: []const ast.HashArg, want: []const u8) Error![]const Value {
         // NOTE-hashofhash / BUG-hashofhashexplicit: ABOVE the implicit/explicit
         // branch, because what is wrong is the defined data NAMES — a property of
@@ -8199,7 +8200,7 @@ pub const Executor = struct {
         if (eqi(want, "data")) try self.hashRejectNestedData(vars);
         var out: std.ArrayList(Value) = .empty;
         for (args) |arg| {
-            if (arg.name) |nm| if (eqi(nm, want)) try out.append(self.arena, try self.ev.eval(arg.value));
+            if (arg.name) |nm| if (eqi(nm, want)) try out.append(self.ev.arena, try self.ev.eval(arg.value));
         }
         // BUG-hashoutputkeys-crash: an explicit key:/data: tag list must match the
         // defined variable count. A SHORT list left trailing entry cells
@@ -8221,7 +8222,7 @@ pub const Executor = struct {
         // reads the defined variables' own PDV values, matching by construction.
         if (out.items.len != 0) for (out.items, 0..) |v, i| try self.hashArgTypeCheck(h, vars[i], v, want);
         if (out.items.len == 0) {
-            for (vars) |v| try out.append(self.arena, self.pdv.get(v) orelse Value.missing);
+            for (vars) |v| try out.append(self.ev.arena, self.pdv.get(v) orelse Value.missing);
         }
         return out.items;
     }
@@ -10063,7 +10064,7 @@ pub const Executor = struct {
     /// sorted SET input — only the `sets` driver can look ahead, so other drivers
     /// leave the flags unset. ponytail: no sortedness check (input assumed sorted).
     fn applyBy(self: *Executor, d: *Driver, bys: []const []const u8) Error!void {
-        const cur = try self.arena.alloc(Value, bys.len);
+        const cur = try self.ev.arena.alloc(Value, bys.len);
         for (bys, 0..) |bv, k| cur[k] = self.pdv.get(bv) orelse Value.missing;
 
         var first_level: usize = 0; // no previous obs → every level is "first"
@@ -10088,7 +10089,7 @@ pub const Executor = struct {
             try self.pdv.set(self.first_names[k], .{ .num = if (k >= first_level) 1 else 0 });
             try self.pdv.set(self.last_names[k], .{ .num = if (k >= last_level) 1 else 0 });
         }
-        self.prev_by = cur;
+        try self.keepTuple(&self.prev_by, cur);
     }
 
     /// Interleaving SET+BY: pick the source whose current row has the smallest BY
@@ -10111,10 +10112,18 @@ pub const Executor = struct {
     }
 
     /// The BY-values of `ds`'s row `row` (missing where a source lacks a BY column).
+    /// They are good for this iteration: `keepTuple` what the next one compares.
     fn byTupleOfSet(self: *Executor, ds: *Dataset, row: usize, cols: []const ?usize) Error![]Value {
-        const out = try self.arena.alloc(Value, cols.len);
+        const out = try self.ev.arena.alloc(Value, cols.len);
         for (cols, 0..) |c, j| out[j] = if (c) |ci| ds.row(row)[ci] else Value.missing;
         return out;
+    }
+
+    /// Copy a BY tuple into `slot`, whose one buffer is used again for every
+    /// observation. The text still belongs to the source rows.
+    fn keepTuple(self: *Executor, slot: *?[]Value, tup: []const Value) Error!void {
+        if (slot.* == null) slot.* = try self.arena.alloc(Value, tup.len);
+        @memcpy(slot.*.?, tup);
     }
 
     /// A character BY key is shortened when read into the PDV. Numeric
@@ -10149,7 +10158,7 @@ pub const Executor = struct {
                 while (di < sd.dss.len) {
                     const ds = sd.dss[di];
                     if (ri < ds.rowCount()) {
-                        const vals = try self.arena.alloc(Value, bys.len);
+                        const vals = try self.ev.arena.alloc(Value, bys.len);
                         for (bys, 0..) |bv, k| {
                             vals[k] = if (ds.indexOf(bv)) |ci| ds.row(ri)[ci] else Value.missing;
                         }

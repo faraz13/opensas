@@ -11406,3 +11406,28 @@ test "PERF-rowpack: packing before every step changes no output (sort, merge, ha
     try std.testing.expect(std.mem.indexOf(u8, outs[0], "edited") != null);
     try std.testing.expectEqualStrings(outs[0], outs[1]);
 }
+
+test "PERF-rowleak: BY groups, hash lookups, LAG and KEEP= leave nothing behind for each observation" {
+    const src =
+        \\data a; do i = 1 to {d}; g = int(i / 5); h = mod(i, 7); output; end; run;
+        \\data u; do h = 0 to 6; w = h * 2; output; end; run;
+        \\data o(keep=g n); set a; by g; retain n;
+        \\  if _n_ = 1 then do; declare hash t(dataset: 'u'); t.defineKey('h'); t.defineData('w'); t.defineDone(); w = .; end;
+        \\  rc = t.find(); p = lag(i); if first.g then n = 0; n + w; if last.g; run;
+        \\data m(drop=n); merge a(in=x) o; by g; if x; run;
+        \\data s; set a o; by g; run;
+    ;
+    var kept: [2]usize = undefined;
+    inline for (.{ "10", "20000" }, &kept) |rows, *k| {
+        resetRcSignals();
+        var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        var out: std.ArrayList(u8) = .empty;
+        var d = sas.diag.Diagnostics.init(a);
+        try interpret(a, &out, &d, try std.mem.replaceOwned(u8, a, src, "{d}", rows), null);
+        try std.testing.expect(!d.hasErrors());
+        k.* = arena.queryCapacity();
+    }
+    try std.testing.expect(kept[1] < kept[0] + (1 << 20));
+}

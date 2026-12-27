@@ -3994,9 +3994,16 @@ pub fn drawGamma(ev: *eval.Evaluator, seed: f64, mt: bool, a: f64) f64 {
 }
 
 fn lagFifo(ev: *eval.Evaluator, name: []const u8, n: usize, v: Value) Value {
-    const key = std.fmt.allocPrint(ev.stateArena(), "{x}", .{@intFromPtr(name.ptr)}) catch return Value.missing;
+    var key_buf: [2 * @sizeOf(usize)]u8 = undefined;
+    const key = std.fmt.bufPrint(&key_buf, "{x}", .{@intFromPtr(name.ptr)}) catch return Value.missing;
     const gop = ev.lag.getOrPut(ev.stateArena(), key) catch return Value.missing;
-    if (!gop.found_existing) gop.value_ptr.* = .empty;
+    if (!gop.found_existing) {
+        gop.value_ptr.* = .empty;
+        gop.key_ptr.* = ev.stateArena().dupe(u8, key) catch {
+            _ = ev.lag.remove(key);
+            return Value.missing;
+        };
+    }
     const fifo = gop.value_ptr;
     // Before the queue fills (the first n obs) there is no prior value: a CHARACTER
     // lag yields blank, a numeric lag yields numeric missing '.' (BUG-lagcharfirst).
