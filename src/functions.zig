@@ -4148,7 +4148,7 @@ pub fn badArity(ev: *eval.Evaluator, name: []const u8, expected: []const u8, got
 fn prxId(v: Value) ?u32 {
     return switch (v) {
         .num => |x| if (isMiss(x) or x < 1) null else @intFromFloat(@trunc(x)),
-        .str => |s| prx.parse(s),
+        .str => |s| prx.idOf(s),
     };
 }
 

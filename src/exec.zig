@@ -6938,7 +6938,7 @@ pub const Executor = struct {
     fn prxIdOf(v: Value) ?u32 {
         return switch (v) {
             .num => |x| if (!(x >= 1)) null else @intFromFloat(@trunc(x)),
-            .str => |str| prx.parse(str),
+            .str => |str| prx.idOf(str),
         };
     }
 
@@ -6949,7 +6949,7 @@ pub const Executor = struct {
         const id = prxIdOf(try self.ev.eval(&c.args[0])) orelse return;
         const times: i64 = @intFromFloat(@trunc(toF64(try self.ev.eval(&c.args[1]))));
         const src = try self.callArgStr(c.args[2]);
-        const out = prx.change(self.arena, id, times, src) catch return;
+        const out = prx.change(self.ev.arena, id, times, src) catch return;
         const dst = if (c.args.len >= 4) c.args[3] else c.args[2];
         if (dst == .variable) try self.pdv.set(dst.variable, .{ .str = out });
         if (c.args.len >= 5 and c.args[4] == .variable)

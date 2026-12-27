@@ -639,22 +639,46 @@ const Entry = struct {
     multiline: bool = false, // /m
     repl: ?[]const u8 = null, // s/// replacement template
     freed: bool = false, // CALL PRXFREE — the pattern no longer matches
-    last_src: []const u8 = "",
-    last_caps: [][2]?usize = &.{},
+    last_src: std.ArrayList(u8) = .empty, // one buffer, reused by every match
+    last_caps: []const [2]?usize = &.{}, // empty until a match, then `caps_buf`
+    caps_buf: [][2]?usize,
     last_which: usize = 0, // PRXPAREN: highest capture group that matched
+
+    fn record(e: *Entry, src: []const u8, mt: Match) void {
+        e.last_src.clearRetainingCapacity();
+        e.last_src.appendSlice(arena(), src) catch {};
+        @memcpy(e.caps_buf, mt.caps);
+        e.last_caps = e.caps_buf;
+        e.last_which = whichLast(mt.caps);
+    }
+
+    /// Back to the state after compiling.
+    fn forget(e: *Entry) void {
+        e.freed = false;
+        e.last_src.clearRetainingCapacity();
+        e.last_caps = &.{};
+        e.last_which = 0;
+    }
 };
 
-const Match = struct { s: usize, e: usize, caps: [][2]?usize };
+/// `caps` is good until the next `search`.
+const Match = struct { s: usize, e: usize, caps: []const [2]?usize };
 
+/// What lives until the run ends: the compiled patterns. Memory for one search
+/// is `g_scratch`, which the next search takes back.
 var g_arena: ?std.heap.ArenaAllocator = null;
+var g_scratch: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
 var g_entries: std.ArrayList(Entry) = .empty;
+var g_by_text: std.StringHashMapUnmanaged(u32) = .empty; // see `idOf`
 
 /// Drop the compiled-pattern registry from a prior run (taste #12) — entries
 /// live in this module's arena; a stale id must not match in the next run.
 pub fn resetPerRun() void {
     if (g_arena) |*ar| ar.deinit();
     g_arena = null;
+    _ = g_scratch.reset(.free_all);
     g_entries = .empty;
+    g_by_text = .empty;
 }
 
 fn arena() std.mem.Allocator {
@@ -709,7 +733,7 @@ pub fn parse(pattern: []const u8) ?u32 {
         return null;
     }
 
-    var e = Entry{ .prog = .{ .alts = alts }, .ncap = p.ncap };
+    var e = Entry{ .prog = .{ .alts = alts }, .ncap = p.ncap, .caps_buf = a.alloc([2]?usize, p.ncap + 1) catch return null };
     for (flags) |f| switch (f) {
         'i' => e.ic = true,
         'g' => e.global = true,
@@ -731,6 +755,20 @@ pub fn parse(pattern: []const u8) ?u32 {
 
     g_entries.append(a, e) catch return null;
     return @intCast(g_entries.items.len); // 1-based id
+}
+
+/// The id of a pattern given as text where an id is expected
+/// (`prxmatch('/x/', s)`): compiled once, then reused with no match recorded,
+/// as if it were compiled again.
+pub fn idOf(pattern: []const u8) ?u32 {
+    if (g_by_text.get(pattern)) |id| {
+        g_entries.items[id - 1].forget();
+        return id;
+    }
+    const id = parse(pattern) orelse return null;
+    const a = arena();
+    g_by_text.put(a, a.dupe(u8, pattern) catch return id, id) catch {};
+    return id;
 }
 
 /// Scan for the closing delimiter, honoring `\<d>` escapes — `/a\//` is the
@@ -787,10 +825,11 @@ fn entryAt(id: u32) ?*Entry {
 
 /// First match of `entry` in `text` at or after `from`, capture spans filled.
 fn search(e: *Entry, text: []const u8, from: usize) ?Match {
-    const a = arena();
+    _ = g_scratch.reset(.{ .retain_with_limit = 1 << 20 });
+    const a = g_scratch.allocator();
+    const caps = a.alloc([2]?usize, e.ncap + 1) catch return null;
     var s = from;
     while (s <= text.len) : (s += 1) {
-        const caps = a.alloc([2]?usize, e.ncap + 1) catch return null;
         @memset(caps, .{ null, null });
         var m = M{ .a = a, .text = text, .ic = e.ic, .dotall = e.dotall, .multiline = e.multiline, .caps = caps };
         for (e.prog.alts) |alt| {
@@ -805,7 +844,7 @@ fn search(e: *Entry, text: []const u8, from: usize) ?Match {
     return null;
 }
 
-fn whichLast(caps: [][2]?usize) usize {
+fn whichLast(caps: []const [2]?usize) usize {
     var i = caps.len;
     while (i > 1) {
         i -= 1;
@@ -820,9 +859,7 @@ pub fn matchId(id: u32, source: []const u8) usize {
     const e = entryAt(id) orelse return 0;
     if (e.freed) return 0;
     const mt = search(e, source, 0) orelse return 0;
-    e.last_src = arena().dupe(u8, source) catch return 0;
-    e.last_caps = mt.caps;
-    e.last_which = whichLast(mt.caps);
+    e.record(source, mt);
     return mt.s + 1;
 }
 
@@ -831,7 +868,7 @@ pub fn posn(id: u32, n: usize) []const u8 {
     const e = entryAt(id) orelse return "";
     if (n >= e.last_caps.len) return "";
     const span = e.last_caps[n];
-    if (span[0]) |lo| if (span[1]) |hi| if (hi <= e.last_src.len) return e.last_src[lo..hi];
+    if (span[0]) |lo| if (span[1]) |hi| if (hi <= e.last_src.items.len) return e.last_src.items[lo..hi];
     return "";
 }
 
@@ -845,19 +882,13 @@ pub fn paren(id: u32) usize {
 /// "no match" (SAS leaves position and length 0 in that case).
 pub const Span = struct { pos: usize = 0, len: usize = 0 };
 
-fn record(e: *Entry, src: []const u8, mt: Match) void {
-    e.last_src = arena().dupe(u8, src) catch "";
-    e.last_caps = mt.caps;
-    e.last_which = whichLast(mt.caps);
-}
-
 /// CALL PRXSUBSTR: first match of `id` in `source` → its 1-based position and
 /// length (0/0 if none). Records the capture buffers for a later CALL PRXPOSN.
 pub fn substr(id: u32, source: []const u8) Span {
     const e = entryAt(id) orelse return .{};
     if (e.freed) return .{};
     const mt = search(e, source, 0) orelse return .{};
-    record(e, source, mt);
+    e.record(source, mt);
     return .{ .pos = mt.s + 1, .len = mt.e - mt.s };
 }
 
@@ -872,7 +903,7 @@ pub fn next(id: u32, source: []const u8, start: usize, stop: usize) Span {
     if (from > hi) return .{};
     const region = source[0..hi];
     const mt = search(e, region, from) orelse return .{};
-    record(e, region, mt);
+    e.record(region, mt);
     return .{ .pos = mt.s + 1, .len = mt.e - mt.s };
 }
 
@@ -895,12 +926,7 @@ pub fn free(id: u32) void {
 /// A literal PRXPARSE call site returns the same id on later executions. After
 /// PRXFREE, SAS makes that id usable again when the call site runs once more.
 pub fn reuse(id: u32) void {
-    if (entryAt(id)) |e| if (e.freed) {
-        e.freed = false;
-        e.last_src = "";
-        e.last_caps = &.{};
-        e.last_which = 0;
-    };
+    if (entryAt(id)) |e| if (e.freed) e.forget();
 }
 
 /// PRXCHANGE: apply the entry's s/// substitution to `source`, up to `times`
@@ -932,7 +958,7 @@ pub fn change(out_a: std.mem.Allocator, id: u32, times: i64, source: []const u8)
 /// Expand a replacement template: `$num`/`\num` → capture num (multi-digit,
 /// mirroring `\num` in the pattern; `$0`/`&` → whole match). Parser.checkRepl
 /// already rejected num > ncap at compile time; the range guard is defense.
-fn expand(a: std.mem.Allocator, out: *std.ArrayList(u8), repl: []const u8, src: []const u8, caps: [][2]?usize) !void {
+fn expand(a: std.mem.Allocator, out: *std.ArrayList(u8), repl: []const u8, src: []const u8, caps: []const [2]?usize) !void {
     var i: usize = 0;
     while (i < repl.len) {
         const c = repl[i];
@@ -1204,4 +1230,26 @@ test "BUG-prxconstruct / GAP-prxinvalidnote: invalid + unsupported fail LOUD (ca
     try t.expect(parse("/(?<n>\\d)\\k<n>/") == null);
     try t.expect(std.mem.indexOf(u8, g_test_last_unsup, "'\\k'") != null);
     diag.resetGap(); // don't leak the gap flag into the exit-code tests
+}
+
+test "matching gives its memory back, and pattern text compiles once" {
+    resetPerRun();
+    defer resetPerRun();
+    const id = parse("/(\\d+)-(?!x)(\\w+)/").?;
+    const text = "some words before the match 12-ab";
+    try t.expectEqual(@as(usize, 29), matchId(id, text));
+    const first = g_arena.?.queryCapacity() + g_scratch.queryCapacity();
+    for (0..10_000) |_| {
+        _ = matchId(id, text);
+        _ = matchId(idOf("/none/").?, text);
+    }
+    try t.expect(g_arena.?.queryCapacity() + g_scratch.queryCapacity() < first + (64 << 10));
+    try t.expectEqual(@as(usize, 2), g_entries.items.len);
+    try t.expectEqualStrings("ab", posn(id, 2));
+    // a failed match keeps the last one; pattern text starts with none
+    _ = matchId(id, "nothing");
+    try t.expectEqualStrings("12", posn(id, 1));
+    _ = matchId(idOf("/(w)ords/").?, text);
+    try t.expectEqualStrings("w", posn(3, 1));
+    try t.expectEqualStrings("", posn(idOf("/(w)ords/").?, 1));
 }
