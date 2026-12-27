@@ -1196,7 +1196,7 @@ fn runStmt(arena: std.mem.Allocator, out: *std.ArrayList(u8), lib: *Library, dia
         // the shared state until the loop above reads it — so PROC SQL is NOT in
         // runProc's `listing` set; it self-stamps around its own output instead.
         g_feedback = null; // drop any echo leaked by a CREATE/INSERT … SELECT
-        const sel_res = try execSelect(arena, lib, diags, stmt);
+        const sel_res = try execSelect(lib.rowAllocator(), lib, diags, stmt);
         // F7 FEEDBACK: the expanded-statement echo goes to the log even under
         // NOEXEC/NOPRINT — SAS writes it while validating the statement.
         if (g_feedback) |fb| try out.appendSlice(arena, fb);
@@ -1609,10 +1609,12 @@ fn runCreate(arena: std.mem.Allocator, lib: *Library, diags: *diag.Diagnostics, 
     }
     if (atKw(stmt, i, "as")) {
         i += 1;
-        var res = applyOutobs((try execSelect(arena, lib, diags, stmt[i..])) orelse return); // OUTOBS= caps written rows (F2)
+        const rows_a = lib.rowAllocator(); // the query's work goes with the step
+        var res = applyOutobs((try execSelect(rows_a, lib, diags, stmt[i..])) orelse return); // OUTOBS= caps written rows (F2)
         try dropDuplicateCols(arena, diags, name, &res);
         const ds = try arena.create(Dataset);
         ds.* = Dataset.init(arena, name);
+        ds.row_arena = rows_a;
         try addResultCols(diags, ds, res.cols); // GH#49: carry attached formats
         for (res.rows) |row| try ds.appendRow(row);
         try recordSort(ds, res.sort, out_opts, diags);
@@ -4035,9 +4037,11 @@ fn execQuery(arena: std.mem.Allocator, lib: *Library, diags: *diag.Diagnostics, 
         // `from realtable as t`; reusing the alias as the table name made table==alias
         // and silently returned no rows (BUG-sqlderivedtable). q.alias stays as-is so
         // `t.col` binds to the derived columns.
-        const name = try std.fmt.allocPrint(arena, "_sqlderived_{d}", .{lib.names.items.len});
-        const sub = try arena.create(Dataset);
-        sub.* = Dataset.init(arena, name);
+        // It stays a member after this step, so only its rows may go in row memory.
+        const name = try std.fmt.allocPrint(lib.arena, "_sqlderived_{d}", .{lib.names.items.len});
+        const sub = try lib.arena.create(Dataset);
+        sub.* = Dataset.init(lib.arena, name);
+        sub.row_arena = lib.rowAllocator();
         try addResultCols(diags, sub, res.cols); // GH#49: carry attached formats through the derived table
         for (res.rows) |row| try sub.appendRow(row);
         try lib.put(name, sub);

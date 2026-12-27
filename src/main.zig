@@ -11407,7 +11407,7 @@ test "PERF-rowpack: packing before every step changes no output (sort, merge, ha
     try std.testing.expectEqualStrings(outs[0], outs[1]);
 }
 
-test "PERF-rowleak: BY groups, hash lookups, LAG and KEEP= leave nothing behind for each observation" {
+test "PERF-rowleak: DATA step, SQL, COMPARE and APPEND leave nothing behind for each observation" {
     const src =
         \\data a; do i = 1 to {d}; g = int(i / 5); h = mod(i, 7); output; end; run;
         \\data u; do h = 0 to 6; w = h * 2; output; end; run;
@@ -11416,6 +11416,10 @@ test "PERF-rowleak: BY groups, hash lookups, LAG and KEEP= leave nothing behind 
         \\  rc = t.find(); p = lag(i); if first.g then n = 0; n + w; if last.g; run;
         \\data m(drop=n); merge a(in=x) o; by g; if x; run;
         \\data s; set a o; by g; run;
+        \\proc sql; create table q as select g, count(*) as c, max(i) as x from a where h > 1 group by g order by x;
+        \\  create table r as select a.i, o.n from a left join o on a.g = o.g; quit;
+        \\proc compare base=a compare=a(where=(i > 0)) noprint; run;
+        \\proc append base=s data=a; run;
     ;
     var kept: [2]usize = undefined;
     inline for (.{ "10", "20000" }, &kept) |rows, *k| {

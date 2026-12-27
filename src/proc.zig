@@ -8704,8 +8704,9 @@ fn appendRows(cx: ProcCtx, proc: []const u8, bn: []const u8, base: *Dataset, vie
     // BASE is mutated in place like PROC SORT's no-OUT= target — guard the
     // read-only libref BEFORE touching rows (GH#15 pattern, main.zig runSort).
     if (lib.readonlyOut(bn)) return lib.failReadonly(bn);
+    const rows_a = lib.rowAllocator();
     for (data.rows.items) |dr| {
-        const row = try arena.alloc(Value, base.columns.items.len);
+        const row = try rows_a.alloc(Value, base.columns.items.len);
         for (base.columns.items, 0..) |bc, k| {
             var v: Value = if (map[k] != null and compat[k]) dr[map[k].?] else if (bc.type == .char) .{ .str = "" } else Value.missing;
             // The BASE= declared length prevails AT THE STORE (doc p.595):
@@ -8727,7 +8728,7 @@ fn appendRows(cx: ProcCtx, proc: []const u8, bn: []const u8, base: *Dataset, vie
             }
             row[k] = v;
         }
-        try base.rows.append(base.arena, row);
+        try base.rows.append(rows_a, row);
     }
     // Re-install BASE as a FRESH object: the end-of-run writer skips a
     // disk-loaded input by pointer identity, so re-saving under the same
@@ -8931,7 +8932,7 @@ fn appendRun(cx: ProcCtx, proc: []const u8, bn: []const u8, raw: *Dataset, args:
     }
     if (cx.lib.encryptedMember(bn) != null or (cx.lib.find(bn) == null and dsfns.encryptedOnDisk(bn)))
         return failGap(diags, ln, "{s}: appending to encrypted member {s} is not supported", .{ proc, bn });
-    const data = (try procInputWith(arena, raw, args.data_opts, wstmt, diags, true)).ds;
+    const data = (try procInputWith(cx.lib.rowAllocator(), raw, args.data_opts, wstmt, diags, true)).ds;
     if (cx.lib.find(bn)) |base| {
         const view: ?[]const ?[]const u8 = if (args.base_opts.len > 0) try appendBaseView(arena, diags, base, args.base_opts, ln) else null;
         return appendRows(cx, proc, bn, base, view, data, args.force, ln);
@@ -9907,6 +9908,7 @@ fn obsNum(srcobs: ?[]const usize, r: usize) usize {
 pub fn runCompare(cx: ProcCtx, out: *std.ArrayList(u8), toks: []const Token) diag.Error!void {
     const arena = cx.arena;
     const lib = cx.lib;
+    const rows_a = lib.rowAllocator(); // what grows with the observations goes with the step
     const diags = cx.diags;
     // GH#68: pessimistic until the comparison completes — every early exit
     // below (a SAS error such as a missing data set, where SAS 9.4 also reads
@@ -10162,15 +10164,15 @@ pub fn runCompare(cx: ProcCtx, out: *std.ArrayList(u8), toks: []const Token) dia
         }
     }
     const wstmt = try whereStmtToks(arena, toks);
-    const b_in = try procInputWith(arena, b_member, base_opts, wstmt, diags, true);
+    const b_in = try procInputWith(rows_a, b_member, base_opts, wstmt, diags, true);
     var cdiags = diag.Diagnostics.init(arena);
-    const c_in = procInputWith(arena, c_member, comp_opts, wstmt, &cdiags, true) catch |e| {
+    const c_in = procInputWith(rows_a, c_member, comp_opts, wstmt, &cdiags, true) catch |e| {
         if (e == error.OutOfMemory) return error.OutOfMemory;
         // SAS 9.4 applies no WHERE statement to a comparison data set that
         // lacks its variable; not modelled.
         var plain = diag.Diagnostics.init(arena);
         if (wstmt != null) {
-            if (procInputWith(arena, c_member, comp_opts, null, &plain, true)) |_| {
+            if (procInputWith(rows_a, c_member, comp_opts, null, &plain, true)) |_| {
                 unsupported("PROC COMPARE: the WHERE statement cannot be applied to the comparison data set");
                 return;
             } else |_| {}
@@ -10346,8 +10348,8 @@ pub fn runCompare(cx: ProcCtx, out: *std.ArrayList(u8), toks: []const Token) dia
     // ID / BY … NOTSORTED: the first pair whose values differ ends the step
     var id_mismatch: ?CompPair = null;
     var by_mismatch: ?CompPair = null; // the first observation of each group
-    const bruns = try compByRuns(arena, b, by_bi.items);
-    const cruns = try compByRuns(arena, c, by_ci.items);
+    const bruns = try compByRuns(rows_a, b, by_bi.items);
+    const cruns = try compByRuns(rows_a, c, by_ci.items);
     var gb: usize = 0;
     var gc: usize = 0;
     // SAS 9.4 reads the comparison data set only as far as the base BY groups
@@ -10416,14 +10418,14 @@ pub fn runCompare(cx: ProcCtx, out: *std.ArrayList(u8), toks: []const Token) dia
                 } else compIdOrder(b, id_bi.items, br, c, id_ci.items, cr, id_desc.items);
                 if (o == .eq) {
                     seq += 1;
-                    try events.append(arena, .{ .kind = .pair, .br = br, .cr = cr, .pi = pairs.items.len, .seq = seq });
-                    try pairs.append(arena, .{ .br = br, .cr = cr });
+                    try events.append(rows_a, .{ .kind = .pair, .br = br, .cr = cr, .pi = pairs.items.len, .seq = seq });
+                    try pairs.append(rows_a, .{ .br = br, .cr = cr });
                     obs_common += 1;
                 } else if (o == .lt) {
-                    try events.append(arena, .{ .kind = .base, .br = br });
+                    try events.append(rows_a, .{ .kind = .base, .br = br });
                     obs_base_only += 1;
                 } else {
-                    try events.append(arena, .{ .kind = .comp, .br = b0, .cr = cr });
+                    try events.append(rows_a, .{ .kind = .comp, .br = b0, .cr = cr });
                     obs_comp_only += 1;
                 }
                 if (o != .gt) {
@@ -10452,19 +10454,19 @@ pub fn runCompare(cx: ProcCtx, out: *std.ArrayList(u8), toks: []const Token) dia
                     break :groups;
                 }
                 seq += 1;
-                try events.append(arena, .{ .kind = .pair, .br = br, .cr = cr, .pi = pairs.items.len, .seq = seq });
-                try pairs.append(arena, .{ .br = br, .cr = cr });
+                try events.append(rows_a, .{ .kind = .pair, .br = br, .cr = cr, .pi = pairs.items.len, .seq = seq });
+                try pairs.append(rows_a, .{ .br = br, .cr = cr });
                 obs_common += 1;
                 br += 1;
                 cr += 1;
             }
         }
         while (br < b1) : (br += 1) {
-            try events.append(arena, .{ .kind = .base, .br = br });
+            try events.append(rows_a, .{ .kind = .base, .br = br });
             obs_base_only += 1;
         }
         while (cr < c1) : (cr += 1) {
-            try events.append(arena, .{ .kind = .comp, .br = b0, .cr = cr });
+            try events.append(rows_a, .{ .kind = .comp, .br = b0, .cr = cr });
             obs_comp_only += 1;
         }
     }
@@ -10473,7 +10475,7 @@ pub fn runCompare(cx: ProcCtx, out: *std.ArrayList(u8), toks: []const Token) dia
     var vars_unequal: usize = 0;
     var total_unequal: usize = 0;
     var diffs: std.ArrayList(CompDiff) = .empty;
-    const pair_unequal = try arena.alloc(bool, pairs.items.len); // OUTNOEQUAL filter
+    const pair_unequal = try rows_a.alloc(bool, pairs.items.len); // OUTNOEQUAL filter
     @memset(pair_unequal, false);
     for (cols.items) |col| {
         // the matched pair must index real columns on BOTH sides — a bad pair
@@ -10487,7 +10489,7 @@ pub fn runCompare(cx: ProcCtx, out: *std.ArrayList(u8), toks: []const Token) dia
                 total_unequal += 1;
                 any = true;
                 pair_unequal[pi] = true;
-                try diffs.append(arena, .{ .p = p, .col = col });
+                try diffs.append(rows_a, .{ .p = p, .col = col });
             }
         }
         if (any) vars_unequal += 1;
@@ -10559,6 +10561,7 @@ pub fn runCompare(cx: ProcCtx, out: *std.ArrayList(u8), toks: []const Token) dia
     if (out_name) |on| {
         const o = try arena.create(Dataset);
         o.* = Dataset.init(arena, on);
+        o.row_arena = rows_a;
         {
             const ti = try o.addColumn("_TYPE_", .char);
             o.columns.items[ti].len = 8;
@@ -10601,7 +10604,7 @@ pub fn runCompare(cx: ProcCtx, out: *std.ArrayList(u8), toks: []const Token) dia
                     else => out_pct and ev.kind == .pair,
                 };
                 if (!want) continue;
-                const r = try arena.alloc(Value, w);
+                const r = try rows_a.alloc(Value, w);
                 r[0] = .{ .str = switch (kind) {
                     0 => "BASE",
                     1 => "COMPARE",
@@ -10628,7 +10631,7 @@ pub fn runCompare(cx: ProcCtx, out: *std.ArrayList(u8), toks: []const Token) dia
                             const bv = b.row(ev.br)[col.bi];
                             const cv = c.row(ev.cr)[col.ci];
                             if (b.columns.items[col.bi].type == .char) {
-                                const pat = try arena.alloc(u8, char_w[k]);
+                                const pat = try rows_a.alloc(u8, char_w[k]);
                                 const bs = valStr(bv);
                                 const cs = valStr(cv);
                                 for (pat, 0..) |*ch, j| {
