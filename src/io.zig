@@ -1640,10 +1640,13 @@ pub fn seedColumns(ds: *Dataset, pdv: *const Pdv) std.mem.Allocator.Error!void {
 /// Append the current PDV as one observation of `ds`, pulling each column's
 /// value from the PDV by name (missing-of-type if the variable is absent).
 /// `appendRow` dupes any char bytes, so the row outlives this PDV state.
-pub fn snapshot(ds: *Dataset, pdv: *const Pdv) std.mem.Allocator.Error!void {
+/// `slots` keeps the PDV slot of each column between calls, null until it is
+/// known; a slot never changes, because `Pdv.vars` is append-only.
+pub fn snapshot(ds: *Dataset, pdv: *const Pdv, slots: []?usize) std.mem.Allocator.Error!void {
     const cells = try ds.rowAllocator().alloc(Value, ds.columns.items.len);
-    for (ds.columns.items, 0..) |col, i| {
-        const v = pdv.get(col.name) orelse missingOf(col.type);
+    for (ds.columns.items, slots, 0..) |col, *slot, i| {
+        if (slot.* == null) slot.* = pdv.indexOf(col.name);
+        const v = if (slot.*) |s| pdv.vars.items[s].value else missingOf(col.type);
         cells[i] = if (col.type == .num) Pdv.storedValue(v, col.len) else v;
     }
     try ds.appendCells(cells);
@@ -4070,10 +4073,11 @@ test "round trip: PDV → snapshot → Dataset → loadRow → fresh PDV" {
 
     var ds = Dataset.init(a, "work.people");
     try seedColumns(&ds, &src); // schema from the PDV, in order
-    try snapshot(&ds, &src); // row 0
+    var out_slots: [2]?usize = .{ null, null };
+    try snapshot(&ds, &src, &out_slots); // row 0
 
     src.reset(); // clobber the source — the dataset must be independent
-    try snapshot(&ds, &src); // row 1: all missing
+    try snapshot(&ds, &src, &out_slots); // row 1: all missing
 
     try std.testing.expectEqual(@as(usize, 2), ds.rowCount());
 

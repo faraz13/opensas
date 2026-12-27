@@ -151,12 +151,25 @@ pub const Dataset = struct {
     pub fn appendCells(self: *Dataset, cells: []Value) !void {
         const a = self.rowAllocator();
         const above: []const Value = if (self.rows.getLastOrNull()) |r| (if (r.len == cells.len) r else &.{}) else &.{};
+        var own: usize = 0;
         for (cells, 0..) |*c, i| switch (c.*) {
             .num => {},
-            .str => |s| c.* = if (above.len > 0 and above[i] == .str and std.mem.eql(u8, above[i].str, s))
-                above[i]
-            else
-                .{ .str = try a.dupe(u8, s) },
+            .str => |s| if (above.len > 0 and above[i] == .str and std.mem.eql(u8, above[i].str, s)) {
+                c.* = above[i];
+            } else {
+                own += s.len;
+            },
+        };
+        // One allocation for the row's new texts, not one for each.
+        const bytes = try a.alloc(u8, own);
+        var at: usize = 0;
+        for (cells, 0..) |*c, i| switch (c.*) {
+            .num => {},
+            .str => |s| if (above.len == 0 or above[i] != .str or above[i].str.ptr != s.ptr or above[i].str.len != s.len) {
+                @memcpy(bytes[at..][0..s.len], s);
+                c.* = .{ .str = bytes[at..][0..s.len] };
+                at += s.len;
+            },
         };
         try self.rows.append(a, cells);
     }

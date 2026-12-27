@@ -1097,6 +1097,8 @@ pub const Executor = struct {
     /// observation to EVERY one; only an explicit `output name;` routes a
     /// single target (BUG-multioutput).
     extra_outs: []const *Dataset = &.{},
+    /// PDV slot of each column of an output data set, filled by io.snapshot.
+    out_slots: std.AutoHashMapUnmanaged(*const Dataset, []?usize) = .empty,
     hashes: std.ArrayList(*HashObject) = .empty, // `declare hash …` objects, live for the step
     declared: []const DeclVar = &.{}, // `length` variables, in declaration order (fixes column order)
     decl_walk: []bool = &.{}, // STAT-PDVORDER-001: declared[k] is seeded by the declare walk
@@ -9585,7 +9587,12 @@ pub const Executor = struct {
 
     fn output(self: *Executor, out: *Dataset) Error!void {
         if (out.columns.items.len == 0) try self.seedSchema(out);
-        try io.snapshot(out, self.pdv);
+        const known = try self.out_slots.getOrPut(self.arena, out);
+        if (!known.found_existing or known.value_ptr.len != out.columns.items.len) {
+            known.value_ptr.* = try self.arena.alloc(?usize, out.columns.items.len);
+            @memset(known.value_ptr.*, null);
+        }
+        try io.snapshot(out, self.pdv, known.value_ptr.*);
     }
 
     /// Seed a fresh output dataset's columns from the PDV, honouring drop/keep and
