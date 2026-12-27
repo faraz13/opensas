@@ -551,5 +551,8 @@ header or function comment), with its guard and its check.
   a macro variable, a name computed from a value) copies its text to the run
   arena. (c) New rows and step-only copies go to `lib.rowAllocator()`; rows in
   the run arena still work, but that memory stays until the program ends.
+  (d) A cell of a stored row never changes in its place: to change a value, put
+  a new row in `ds.rows`. The pack of a data set whose rows are at the same
+  addresses is used again without a look at the cells (a Debug build does look).
   `OPENSAS_ROW_LIMIT_MB=0` packs before every step: run the corpus with it after
   a change here.

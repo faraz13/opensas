@@ -4,9 +4,10 @@
 //! A live cell is a 24-byte `Value` plus its text, and a program keeps every
 //! WORK data set until it ends. A wide 400,000-row program with ten steps held
 //! 19 GB that way. So before a step starts, when the heap is over its limit,
-//! `Heap.park` packs every data set of the library by column (each distinct text
-//! once, plus a 1/2/4-byte id per row) and frees the heap. `Heap.unpark` makes
-//! the rows again when a step looks the data set up.
+//! `Heap.park` packs every data set of the library by column and frees the heap.
+//! A column of repeated texts keeps each distinct text once, plus a 1/2/4-byte
+//! id per row. `Heap.unpark` makes the rows again when a step looks the data set
+//! up. A data set that a step only read keeps its pack.
 //!
 //! The packed form is exact: every bit of a number (special missings live in
 //! the NaN payload) and every byte of a text come back.
@@ -28,6 +29,16 @@ pub const default_limit: usize = 256 << 20;
 /// only this many columns need working memory at one time.
 const group = 8;
 
+/// Rows handled at a time, one column after the other: few enough to stay in
+/// the cache.
+const block = 128;
+
+/// A text column gets no ids once it has this many distinct texts and they
+/// repeat less than `min_repeats` times: finding them again costs more than
+/// their bytes.
+const max_unrepeated = 4096;
+const min_repeats = 4;
+
 const Ids = union(enum) { b1: []const u8, b2: []const u16, b4: []const u32 };
 
 const Column = union(enum) {
@@ -35,6 +46,8 @@ const Column = union(enum) {
     same: Value,
     num: []const f64,
     text: struct { distinct: []const []const u8, ids: Ids },
+    /// Row `i` holds the bytes from the end of row `i - 1` to `ends[i]`.
+    plain: struct { bytes: []const u8, ends: []const usize },
     /// Numbers and texts in one column (a type the schema does not promise).
     mixed: []const Value,
 };
@@ -45,6 +58,8 @@ pub const Pack = struct {
     columns: []const Column = &.{},
     /// Rows of unequal width, kept as they are.
     ragged: ?[]const Row = null,
+    /// Where `rowsIn` put the cells, until the heap is freed.
+    made: ?[*]const Value = null,
 
     /// Pack `rows`. `backing` supplies the pack and the working memory.
     pub fn create(backing: std.mem.Allocator, rows: []const Row) !*Pack {
@@ -86,7 +101,7 @@ pub const Pack = struct {
     }
 
     /// The rows again, in `a`. Texts point into the pack.
-    fn rowsIn(self: *const Pack, a: std.mem.Allocator) ![]Row {
+    fn rowsIn(self: *Pack, a: std.mem.Allocator) ![]Row {
         const rows = try a.alloc(Row, self.nrows);
         if (self.ragged) |r| {
             @memcpy(rows, r);
@@ -95,28 +110,46 @@ pub const Pack = struct {
         const width = self.columns.len;
         const cells = try a.alloc(Value, self.nrows * width);
         for (rows, 0..) |*r, i| r.* = cells[i * width ..][0..width];
-        var at: usize = 0;
-        while (at < width) : (at += group) {
-            const end = @min(at + group, width);
-            for (0..self.nrows) |i| {
-                for (self.columns[at..end], cells[i * width + at ..][0 .. end - at]) |*c, *cell| cell.* = valueAt(c, i);
+        var from: usize = 0;
+        while (from < self.nrows) : (from += block) {
+            const to = @min(from + block, self.nrows);
+            for (self.columns, 0..) |*c, j| {
+                switch (c.*) {
+                    .same => |v| for (from..to) |i| {
+                        cells[i * width + j] = v;
+                    },
+                    .num => |n| for (from..to) |i| {
+                        cells[i * width + j] = .{ .num = n[i] };
+                    },
+                    .text => |t| switch (t.ids) {
+                        inline else => |ids| for (from..to) |i| {
+                            cells[i * width + j] = .{ .str = t.distinct[ids[i]] };
+                        },
+                    },
+                    .plain, .mixed => for (from..to) |i| {
+                        cells[i * width + j] = valueAt(c, i);
+                    },
+                }
             }
         }
+        self.made = cells.ptr;
         return rows;
     }
 
-    /// Whether `rows` are still what `rowsIn` made: a step that only read them
-    /// leaves each number's bits and each text's address as they were.
+    /// Whether `rows` are still what `rowsIn` made. A cell never changes in its
+    /// place, so the address of each row tells it.
     fn holds(self: *const Pack, rows: []const Row) bool {
         if (rows.len != self.nrows) return false;
         if (self.ragged) |kept| {
             for (kept, rows) |k, r| if (k.ptr != r.ptr or k.len != r.len) return false;
             return true;
         }
-        for (rows, 0..) |r, i| {
-            if (r.len != self.columns.len) return false;
-            for (self.columns, r) |*c, v| if (!identical(valueAt(c, i), v)) return false;
-        }
+        const width = self.columns.len;
+        const made = self.made orelse return false;
+        for (rows, 0..) |r, i| if (r.len != width or r.ptr != made + i * width) return false;
+        if (std.debug.runtime_safety) for (rows, 0..) |r, i| {
+            for (self.columns, r) |*c, v| std.debug.assert(identical(valueAt(c, i), v));
+        };
         return true;
     }
 };
@@ -148,73 +181,114 @@ fn valueAt(c: *const Column, i: usize) Value {
                 inline else => |ids| @as(usize, ids[i]),
             }
         ] },
+        .plain => |t| .{ .str = t.bytes[if (i == 0) 0 else t.ends[i - 1]..t.ends[i]] },
         .mixed => |m| m[i],
     };
 }
 
-/// One column while it is packed. A number has no id: it sets `number`.
-const Builder = struct {
-    ids: []u32,
-    nums: []f64,
-    seen: std.StringHashMapUnmanaged(u32) = .empty,
-    distinct: std.ArrayList([]const u8) = .empty,
-    texts: usize = 0,
-    nums_same: bool = true,
+/// One column while it is packed. `plain` and `mixed` are only a verdict:
+/// `finish` reads the column again.
+const Builder = union(enum) {
+    num: struct { all: []f64, same: bool = true },
+    text: Texts,
+    plain,
+    mixed,
 
-    const number = std.math.maxInt(u32);
+    fn init(work: std.mem.Allocator, first: Value, n: usize) !Builder {
+        return switch (first) {
+            .num => .{ .num = .{ .all = try work.alloc(f64, n) } },
+            .str => .{ .text = .{ .ids = try work.alloc(u32, n) } },
+        };
+    }
 
-    fn add(self: *Builder, a: std.mem.Allocator, work: std.mem.Allocator, i: usize, v: Value) !void {
-        switch (v) {
-            .num => |x| {
-                if (self.ids.len > 0) self.ids[i] = number;
-                if (self.nums.len == 0) self.nums = try work.alloc(f64, self.ids.len);
-                self.nums[i] = x;
-                if (bits(x) != bits(self.nums[0]) or self.texts > 0) self.nums_same = false;
+    /// Take column `j` of the rows from `from` on.
+    fn add(self: *Builder, work: std.mem.Allocator, rows: []const Row, from: usize, j: usize) !void {
+        switch (self.*) {
+            .num => |*b| for (rows, from..) |r, i| switch (r[j]) {
+                .num => |x| {
+                    b.all[i] = x;
+                    if (bits(x) != bits(b.all[0])) b.same = false;
+                },
+                .str => {
+                    self.* = .mixed;
+                    return;
+                },
             },
-            .str => |s| {
-                self.texts += 1;
-                if (i > 0 and self.ids[i - 1] != number) {
-                    const last = self.ids[i - 1];
-                    if (std.mem.eql(u8, self.distinct.items[last], s)) {
-                        self.ids[i] = last;
+            .text => |*b| {
+                for (rows, from..) |r, i| switch (r[j]) {
+                    .str => |s| b.ids[i] = try b.idOf(work, s),
+                    .num => {
+                        self.* = .mixed;
                         return;
-                    }
-                }
-                const slot = try self.seen.getOrPut(work, s);
-                if (!slot.found_existing) {
-                    slot.value_ptr.* = @intCast(self.distinct.items.len);
-                    slot.key_ptr.* = try a.dupe(u8, s);
-                    try self.distinct.append(work, slot.key_ptr.*);
-                }
-                self.ids[i] = slot.value_ptr.*;
+                    },
+                };
+                const distinct = b.distinct.items.len;
+                if (distinct > max_unrepeated and distinct * min_repeats > from + rows.len) self.* = .plain;
             },
+            .plain, .mixed => {},
         }
     }
 
-    fn finish(self: *Builder, a: std.mem.Allocator) !Column {
-        const n = self.ids.len;
-        if (self.texts == 0) {
-            if (self.nums_same) return .{ .same = .{ .num = self.nums[0] } };
-            return .{ .num = try a.dupe(f64, self.nums) };
+    fn finish(self: *const Builder, a: std.mem.Allocator, rows: []const Row, j: usize) !Column {
+        switch (self.*) {
+            .num => |b| return if (b.same) .{ .same = .{ .num = b.all[0] } } else .{ .num = try a.dupe(f64, b.all) },
+            .text => |b| {
+                const distinct = try a.alloc([]const u8, b.distinct.items.len);
+                for (b.distinct.items, distinct) |from, *to| to.* = try a.dupe(u8, from);
+                if (distinct.len == 1) return .{ .same = .{ .str = distinct[0] } };
+                return .{ .text = .{
+                    .distinct = distinct,
+                    .ids = if (distinct.len <= 1 << 8)
+                        .{ .b1 = try narrow(u8, a, b.ids) }
+                    else if (distinct.len <= 1 << 16)
+                        .{ .b2 = try narrow(u16, a, b.ids) }
+                    else
+                        .{ .b4 = try a.dupe(u32, b.ids) },
+                } };
+            },
+            .plain => {
+                const ends = try a.alloc(usize, rows.len);
+                var end: usize = 0;
+                for (rows, ends) |r, *e| {
+                    if (r[j] != .str) return mixedColumn(a, rows, j);
+                    end += r[j].str.len;
+                    e.* = end;
+                }
+                const bytes = try a.alloc(u8, end);
+                for (rows, ends) |r, e| @memcpy(bytes[e - r[j].str.len .. e], r[j].str);
+                return .{ .plain = .{ .bytes = bytes, .ends = ends } };
+            },
+            .mixed => return mixedColumn(a, rows, j),
         }
-        if (self.texts < n) {
-            const cells = try a.alloc(Value, n);
-            for (cells, self.ids, 0..) |*c, id, i| c.* = if (id == number) .{ .num = self.nums[i] } else .{ .str = self.distinct.items[id] };
-            return .{ .mixed = cells };
-        }
-        const distinct = self.distinct.items;
-        if (distinct.len == 1) return .{ .same = .{ .str = distinct[0] } };
-        return .{ .text = .{
-            .distinct = try a.dupe([]const u8, distinct),
-            .ids = if (distinct.len <= 1 << 8)
-                .{ .b1 = try narrow(u8, a, self.ids) }
-            else if (distinct.len <= 1 << 16)
-                .{ .b2 = try narrow(u16, a, self.ids) }
-            else
-                .{ .b4 = try a.dupe(u32, self.ids) },
-        } };
     }
 };
+
+const Texts = struct {
+    ids: []u32,
+    seen: std.StringHashMapUnmanaged(u32) = .empty,
+    distinct: std.ArrayList([]const u8) = .empty,
+    last: u32 = 0,
+
+    fn idOf(self: *Texts, work: std.mem.Allocator, s: []const u8) !u32 {
+        if (self.distinct.items.len > 0) {
+            const above = self.distinct.items[self.last];
+            if (above.len == s.len and (above.ptr == s.ptr or std.mem.eql(u8, above, s))) return self.last;
+        }
+        const slot = try self.seen.getOrPut(work, s);
+        if (!slot.found_existing) {
+            slot.value_ptr.* = @intCast(self.distinct.items.len);
+            try self.distinct.append(work, s);
+        }
+        self.last = slot.value_ptr.*;
+        return self.last;
+    }
+};
+
+fn mixedColumn(a: std.mem.Allocator, rows: []const Row, j: usize) !Column {
+    const cells = try a.alloc(Value, rows.len);
+    for (rows, cells) |r, *c| c.* = try own(a, r[j]);
+    return .{ .mixed = cells };
+}
 
 fn narrow(comptime T: type, a: std.mem.Allocator, ids: []const u32) ![]const T {
     const out = try a.alloc(T, ids.len);
@@ -223,13 +297,15 @@ fn narrow(comptime T: type, a: std.mem.Allocator, ids: []const u32) ![]const T {
 }
 
 fn packColumns(a: std.mem.Allocator, work: std.mem.Allocator, rows: []const Row, first: usize, out: []Column) !void {
-    std.debug.assert(rows.len < Builder.number);
+    std.debug.assert(rows.len <= std.math.maxInt(u32));
     var builders: [group]Builder = undefined;
-    for (builders[0..out.len]) |*b| b.* = .{ .ids = try work.alloc(u32, rows.len), .nums = &.{} };
-    for (rows, 0..) |r, i| {
-        for (builders[0..out.len], r[first..][0..out.len]) |*b, v| try b.add(a, work, i, v);
+    for (builders[0..out.len], rows[0][first..][0..out.len]) |*b, v| b.* = try .init(work, v, rows.len);
+    var from: usize = 0;
+    while (from < rows.len) : (from += block) {
+        const some = rows[from..@min(from + block, rows.len)];
+        for (builders[0..out.len], first..) |*b, j| try b.add(work, some, from, j);
     }
-    for (builders[0..out.len], out) |*b, *c| c.* = try b.finish(a);
+    for (builders[0..out.len], out, first..) |*b, *c, j| c.* = try b.finish(a, rows, j);
 }
 
 /// The session's live rows and packs. One per run, owned by `main.interpret`.
@@ -286,6 +362,7 @@ pub const Heap = struct {
                 if (ds.pack == p) break true;
             } else false;
             if (used) {
+                p.made = null; // new rows may get the same address
                 self.packs.items[kept] = p;
                 kept += 1;
             } else p.destroy();
@@ -358,8 +435,8 @@ test "pack and unpack give every bit back: missings, wide dictionaries, mixed an
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
-    // Column 3 has over 65,536 distinct texts and column 4 between 257 and
-    // 65,536, so each id width is used.
+    // Column 2 has 1-byte ids, column 4 has 2-byte ids, and column 3 has none,
+    // because its texts never repeat.
     const n = 70_000;
     const rows = try a.alloc(Row, n);
     for (rows, 0..) |*r, i| {
@@ -382,12 +459,30 @@ test "pack and unpack give every bit back: missings, wide dictionaries, mixed an
     }
     const pack = try Pack.create(testing.allocator, rows);
     defer pack.destroy();
+    try testing.expect(pack.columns[3] == .plain);
+    try testing.expect(pack.columns[4].text.ids == .b2);
     const back = try pack.rowsIn(a);
     try expectSameRows(rows, back);
     try testing.expect(pack.holds(back));
     try testing.expect(!pack.holds(rows)); // equal texts elsewhere: packed again, never trusted
     std.mem.swap(Row, &back[0], &back[1]);
     try testing.expect(!pack.holds(back));
+}
+
+test "a column with over 65,536 texts that repeat has 4-byte ids" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const rows = try a.alloc(Row, min_repeats * 66_000);
+    for (rows, 0..) |*r, i| {
+        const cells = try a.alloc(Value, 1);
+        cells[0] = .{ .str = try std.fmt.allocPrint(a, "{d}", .{i / min_repeats}) };
+        r.* = cells;
+    }
+    const pack = try Pack.create(testing.allocator, rows);
+    defer pack.destroy();
+    try testing.expect(pack.columns[0].text.ids == .b4);
+    try expectSameRows(rows, try pack.rowsIn(a));
 }
 
 test "rows of unequal width survive" {
