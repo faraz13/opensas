@@ -4573,6 +4573,19 @@ fn substituteAggs(arena: std.mem.Allocator, diags: *diag.Diagnostics, ds: *Datas
 /// first operand (BUG-sqlaggexpr). MIN/MAX use a generic (numeric-or-character)
 /// compare; COUNT skips missing and honours DISTINCT; SUM/AVG coerce to numeric.
 fn computeAggExpr(arena: std.mem.Allocator, diags: *diag.Diagnostics, ds: *Dataset, f: AggFn, arg: []const Token, grp: []const usize, distinct: bool) diag.Error!Value {
+    // The variable table and the values are for one group. Its memory serves
+    // the next group: a wide table took 0.5 MB for each one.
+    defer _ = g_agg_scratch.reset(.{ .retain_with_limit = agg_scratch_kept });
+    return switch (try foldAggExpr(g_agg_scratch.allocator(), diags, ds, f, arg, grp, distinct)) {
+        .num => |x| .{ .num = x },
+        .str => |s| .{ .str = try arena.dupe(u8, s) },
+    };
+}
+
+var g_agg_scratch: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+const agg_scratch_kept: usize = 16 << 20;
+
+fn foldAggExpr(arena: std.mem.Allocator, diags: *diag.Diagnostics, ds: *Dataset, f: AggFn, arg: []const Token, grp: []const usize, distinct: bool) diag.Error!Value {
     // BUG-sqlnestedagg: an aggregate's ARGUMENT may not itself contain an aggregate —
     // SAS errors "Summary functions nested in this fashion are not supported." This is
     // the sole compound-argument path (bare col/`*` never nest); the old code ran
