@@ -70,6 +70,10 @@ pub fn main(init: std.process.Init) !void {
         }
     }
     if (file == null) usageExit("no program file", "");
+    if (init.environ_map.get("OPENSAS_ROW_LIMIT_MB")) |text| {
+        const mb = std.fmt.parseInt(u32, text, 10) catch usageExit("OPENSAS_ROW_LIMIT_MB is not a whole number: ", text);
+        row_limit = @as(usize, mb) << 20;
+    }
     sas.macro.setAutocallDir(sasautos);
 
     const src = Io.Dir.cwd().readFileAlloc(io, file.?, a, max_file) catch |e| {
@@ -202,6 +206,10 @@ pub fn interpretEmbedded(a: std.mem.Allocator, out: *std.ArrayList(u8), diags: *
     try interpret(a, out, diags, src, null);
 }
 
+/// `$OPENSAS_ROW_LIMIT_MB`: live row memory above which data sets are packed
+/// between steps. 0 packs before every step, which is how to test the packing.
+var row_limit: ?usize = null;
+
 /// Run a whole `.sas` source, appending all program output to `out`. `io` is
 /// null for the pure-in-memory path (unit tests, corpus programs); with an `Io`,
 /// CSV-backed LIBNAME datasets are read before and written after the run.
@@ -229,7 +237,11 @@ pub fn interpret(a: std.mem.Allocator, out: *std.ArrayList(u8), diags: *sas.diag
     temp_alloc = a;
     defer cleanupTemporaryFilenames();
     fileref_count = 0; // new session: drop prior-run filerefs (their name/path slices point into the prior run's freed arena — wasm runs many programs per load)
+    var heap = sas.rowpack.Heap.init(std.heap.page_allocator);
+    defer heap.deinit();
+    if (row_limit) |n| heap.limit = n;
     var lib = sas.exec.Library.init(a);
+    lib.heap = &heap;
     lib.diags = diags; // GH#15: so a read-only-libref output access reports LOUD
     sas.functions.bindLibrary(&lib); // BUG-sclbind: give SCL fns the live Library
     defer lib.wipeOutputIntents();
@@ -332,7 +344,7 @@ pub fn interpret(a: std.mem.Allocator, out: *std.ArrayList(u8), diags: *sas.diag
     // STAT-PLAN-004: a PROC PLAN left open at the end of the program.
     try sas.plan.finish(diags);
 
-    if (io) |iov| try writeLibOutputs(a, iov, &lib, libref_list.items, loaded_ro.items);
+    if (io) |iov| try writeLibOutputs(iov, &lib, libref_list.items, loaded_ro.items);
 }
 
 /// State the interleaved step-runner needs, passed through `expandExec` as an
@@ -553,6 +565,7 @@ fn runExpanded(ctx: *StepCtx, text: []const u8) sas.diag.Error!void {
             if (!ctx.diags.syntax_check) ctx.diags.spendStepErrors();
             ctx.reg_session = null; // a new DATA/PROC step terminates REG
             ctx.glm_session = null; // and retained GLM state
+            try ctx.lib.parkRows(); // no step runs now, so no row is in use
             // GH#68: every DATA/PROC step starts by resetting &SYSINFO to 0
             // (SAS 9.4: it reads 0 after any step following a PROC COMPARE,
             // and survives global statements); PROC COMPARE then sets it. This
@@ -1067,7 +1080,7 @@ fn runProcCopy(ctx: *StepCtx, toks: []const Token) sas.diag.Error!void {
             userErr(ctx.diags, "PROC COPY: {s} not found", .{full});
             return;
         };
-        try writeMember(a, iov, out_lr, m, ds);
+        try writeMember(iov, out_lr, m, ds);
     }
 }
 
@@ -1154,6 +1167,7 @@ fn invalidEncryptionKey(diags: *sas.diag.Diagnostics, t: Token) !void {
 /// reference succeed. Plaintext `.labels` sidecars and `.csv`/`.xpt` fallbacks
 /// are never used for an encrypted request.
 fn loadLibInputs(a: std.mem.Allocator, io: Io, lib: *sas.exec.Library, librefs: []const Libref, toks: []const Token, loaded_ro: *std.ArrayList(*sas.dataset.Dataset), damaged: *std.StringHashMap(void), diags: *sas.diag.Diagnostics, phase: enum { preload, step }) !void {
+    const rows_a = lib.rowAllocator();
     const sort_target = if (toks.len >= 2 and eqi(toks[0].text, "proc") and eqi(toks[1].text, "sort")) sortInPlaceTarget(toks) else null;
     var data_header = false;
     members: for (toks, 0..) |t, i| {
@@ -1180,7 +1194,7 @@ fn loadLibInputs(a: std.mem.Allocator, io: Io, lib: *sas.exec.Library, librefs: 
         var cred_ptr: ?*const sas.sas7bdat.Credential = null;
         if (enc.intent.credential) |*c| cred_ptr = c;
         const no_plaintext = enc.saw_key or enc.saw_encrypt;
-        if (lib.find(t.text) != null) {
+        if (lib.has(t.text)) {
             if (lib.encryptedMember(t.text)) |stored| {
                 if (cred_ptr == null or !std.mem.eql(u8, &sas.exec.Library.keyTag(cred_ptr.?), &stored.tag))
                     try invalidEncryptionKey(diags, t);
@@ -1196,7 +1210,7 @@ fn loadLibInputs(a: std.mem.Allocator, io: Io, lib: *sas.exec.Library, librefs: 
                 try diags.report(.err, t.line, "ENCRYPT= / ENCRYPTKEY= is only supported for SAS7BDAT members; {s} is not a SAS7BDAT file", .{two.lr.dir});
                 continue;
             }
-            if (Io.Dir.cwd().readFileAlloc(io, two.lr.dir, a, max_file)) |bytes| {
+            if (Io.Dir.cwd().readFileAlloc(io, two.lr.dir, rows_a, max_file)) |bytes| {
                 const held = sas.io.stampedMemberName(two.lr.dir, bytes);
                 const name_ok = eqi(two.ds, held) or
                     (two.ds.len > 8 and held.len == 8 and eqi(two.ds[0..8], held));
@@ -1204,8 +1218,9 @@ fn loadLibInputs(a: std.mem.Allocator, io: Io, lib: *sas.exec.Library, librefs: 
                     const algorithm = sas.sas7bdat.detectEncryption(bytes) catch .none;
                     const encrypted_input = algorithm != .none;
                     if (phase == .preload and encrypted_input) continue;
-                    if (sas.io.readByExtWithOptions(a, two.lr.dir, bytes, t.text, cred_ptr)) |maybe| {
-                        if (maybe) |ds| {
+                    if (sas.io.readByExtWithOptions(rows_a, two.lr.dir, bytes, t.text, cred_ptr)) |maybe| {
+                        if (maybe) |loaded| {
+                            const ds = try sas.rowpack.keep(a, loaded);
                             if (!encrypted_input) {
                                 const dot = std.mem.lastIndexOfScalar(u8, two.lr.dir, '.') orelse two.lr.dir.len;
                                 const lpath = try std.fmt.allocPrint(a, "{s}{s}", .{ two.lr.dir[0..dot], sas.io.label_ext });
@@ -1216,6 +1231,7 @@ fn loadLibInputs(a: std.mem.Allocator, io: Io, lib: *sas.exec.Library, librefs: 
                             try lib.putInput(t.text, ds);
                             if (encrypted_input) if (cred_ptr) |c| try lib.setEncryptedMember(t.text, .{ .tag = sas.exec.Library.keyTag(c), .algorithm = algorithm });
                             try loaded_ro.append(a, ds);
+                            try lib.parkRows();
                         }
                     } else |e| switch (e) {
                         error.OutOfMemory => return error.OutOfMemory,
@@ -1253,10 +1269,11 @@ fn loadLibInputs(a: std.mem.Allocator, io: Io, lib: *sas.exec.Library, librefs: 
         for (sas.io.member_exts) |ext| {
             if (no_plaintext and !sas.io.endsWithIgnoreCase(ext, ".sas7bdat")) continue;
             const path = try std.fmt.allocPrint(a, "{s}/{s}{s}", .{ two.lr.dir, two.ds, ext });
-            const bytes = Io.Dir.cwd().readFileAlloc(io, path, a, max_file) catch continue;
+            const bytes = Io.Dir.cwd().readFileAlloc(io, path, rows_a, max_file) catch continue;
             if (phase == .preload and sas.io.isEncryptedSas7bdat(bytes)) break;
-            if (sas.io.readByExtWithOptions(a, path, bytes, t.text, cred_ptr)) |maybe| {
-                if (maybe) |ds| {
+            if (sas.io.readByExtWithOptions(rows_a, path, bytes, t.text, cred_ptr)) |maybe| {
+                if (maybe) |loaded| {
+                    const ds = try sas.rowpack.keep(a, loaded);
                     const algorithm = sas.sas7bdat.detectEncryption(bytes) catch .none;
                     const encrypted_input = algorithm != .none;
                     if (!encrypted_input) {
@@ -1268,6 +1285,7 @@ fn loadLibInputs(a: std.mem.Allocator, io: Io, lib: *sas.exec.Library, librefs: 
                     try lib.putInput(t.text, ds); // GH#15: preloading a readonly INPUT is a legal read
                     if (encrypted_input) if (cred_ptr) |c| try lib.setEncryptedMember(t.text, .{ .tag = sas.exec.Library.keyTag(c), .algorithm = algorithm });
                     try loaded_ro.append(a, ds); // read-only input — not re-written unless replaced
+                    try lib.parkRows();
                     break;
                 }
             } else |e| switch (e) {
@@ -1319,7 +1337,7 @@ fn shouldPersist(ds: *sas.dataset.Dataset, loaded_ro: []const *sas.dataset.Datas
     return std.mem.indexOfScalar(*sas.dataset.Dataset, loaded_ro, ds) == null;
 }
 
-fn writeLibOutputs(a: std.mem.Allocator, io: Io, lib: *sas.exec.Library, librefs: []const Libref, loaded_ro: []const *sas.dataset.Dataset) !void {
+fn writeLibOutputs(io: Io, lib: *sas.exec.Library, librefs: []const Libref, loaded_ro: []const *sas.dataset.Dataset) !void {
     for (lib.names.items, 0..) |nm, i| {
         const two = splitTwoLevel(librefs, nm) orelse continue;
         if (two.lr.readonly) continue;
@@ -1341,7 +1359,8 @@ fn writeLibOutputs(a: std.mem.Allocator, io: Io, lib: *sas.exec.Library, librefs
         }
         var intent_ptr: ?*const sas.io.EncryptionIntent = null;
         if (intent) |*in| intent_ptr = in;
-        try writeMemberWithIntent(a, io, two.lr, two.ds, lib.sets.items[i], intent_ptr);
+        try lib.parkRows();
+        try writeMemberWithIntent(io, two.lr, two.ds, lib.at(i), intent_ptr);
     }
 }
 
@@ -1349,8 +1368,8 @@ fn writeLibOutputs(a: std.mem.Allocator, io: Io, lib: *sas.exec.Library, librefs
 /// writeLibOutputs and the eager PROC COPY path (GAP-proccopy), which must
 /// write through the binding CURRENT at copy time — the end-of-run pass only
 /// sees the libref's FINAL binding.
-fn writeMember(a: std.mem.Allocator, io: Io, lr: Libref, ds_name: []const u8, ds: *sas.dataset.Dataset) sas.diag.Error!void {
-    return writeMemberWithIntent(a, io, lr, ds_name, ds, null);
+fn writeMember(io: Io, lr: Libref, ds_name: []const u8, ds: *sas.dataset.Dataset) sas.diag.Error!void {
+    return writeMemberWithIntent(io, lr, ds_name, ds, null);
 }
 
 fn replaceEncryptedMember(io: Io, path: []const u8, bytes: []const u8) !void {
@@ -1361,8 +1380,12 @@ fn replaceEncryptedMember(io: Io, path: []const u8, bytes: []const u8) !void {
     try file.replace(io);
 }
 
-fn writeMemberWithIntent(a: std.mem.Allocator, io: Io, lr: Libref, ds_name: []const u8, ds: *sas.dataset.Dataset, intent: ?*const sas.io.EncryptionIntent) sas.diag.Error!void {
+fn writeMemberWithIntent(io: Io, lr: Libref, ds_name: []const u8, ds: *sas.dataset.Dataset, intent: ?*const sas.io.EncryptionIntent) sas.diag.Error!void {
     if (ds.write_blocked) return;
+    // Each file is built whole in memory, so its bytes go once it is written.
+    var file_arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer file_arena.deinit();
+    const a = file_arena.allocator();
     const encrypted = if (intent) |in| in.algorithm != .none else false;
     // A native companion may contain a unique index. Replacing the data
     // alone would leave the index pointing at the old observations.
@@ -3036,7 +3059,7 @@ fn commitOut(a: std.mem.Allocator, lib: *sas.exec.Library, diags: *sas.diag.Diag
 /// replacing it destroys real data. Reuses BUG-existdisk's probe rather than a
 /// second one.
 fn memberExists(lib: *sas.exec.Library, name: []const u8) bool {
-    return lib.find(name) != null or sas.functions.memberOnDisk(name);
+    return lib.has(name) or sas.functions.memberOnDisk(name);
 }
 
 /// Parse a DATA-step body and execute it into a fresh dataset, capturing its
@@ -3081,6 +3104,7 @@ fn runData(a: std.mem.Allocator, out: *std.ArrayList(u8), lib: *sas.exec.Library
 
     const ds = try a.create(sas.dataset.Dataset);
     ds.* = sas.dataset.Dataset.init(a, name);
+    ds.row_arena = lib.rowAllocator();
     // Build the extra outputs up front so `output m2;` writes into the SAME
     // dataset object the registration below (and runStep's option-application)
     // will see. They are REGISTERED after the step, with the primary, so a
@@ -3091,6 +3115,7 @@ fn runData(a: std.mem.Allocator, out: *std.ArrayList(u8), lib: *sas.exec.Library
     for (extras, 0..) |x, i| {
         const xd = try a.create(sas.dataset.Dataset);
         xd.* = sas.dataset.Dataset.init(a, x.name);
+        xd.row_arena = lib.rowAllocator();
         xds[i] = xd;
     }
     ex.extra_outs = xds;
@@ -9215,7 +9240,7 @@ test "GAP-xport0colskip: a 0-variable dataset refuses BOTH writes LOUDLY (no pha
     Io.Dir.cwd().deleteFile(io_, "/tmp/opensas_0col/empty.csv") catch {};
     g_failed = false;
     g_test_last_err = "";
-    try writeMember(a, io_, lr, "empty", empty);
+    try writeMember(io_, lr, "empty", empty);
     try std.testing.expect(g_failed); // → exit 2 (D-009 gap), never exit 0
     try std.testing.expect(std.mem.indexOf(u8, g_test_last_err, "0-variable") != null);
     try std.testing.expectError(error.FileNotFound, Io.Dir.cwd().access(io_, "/tmp/opensas_0col/empty.sas7bdat", .{}));
@@ -9236,7 +9261,7 @@ test "GAP-xport0colskip: a 0-variable dataset refuses BOTH writes LOUDLY (no pha
     _ = try ctrl.addColumn("x", .num);
     try ctrl.appendRow(&.{.{ .num = 1 }});
     g_failed = false;
-    try writeMember(a, io_, lr, "ctrl", ctrl);
+    try writeMember(io_, lr, "ctrl", ctrl);
     try std.testing.expect(!g_failed);
     const s7 = try Io.Dir.cwd().readFileAlloc(io_, "/tmp/opensas_0col/ctrl.sas7bdat", a, max_file);
     const back = try sas.io.readSas7bdat(a, s7, "o.ctrl"); // and it reads back
@@ -11344,4 +11369,40 @@ test "SET keeps the first numeric width and warns once on narrowing, identifying
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, log, "WARNING:"));
     try std.testing.expect(std.mem.indexOf(u8, log, "for the variable x by input data set(s)") != null);
     try std.testing.expect(std.mem.indexOf(u8, log, "for the BY variable k by input data sets") != null);
+}
+
+test "PERF-rowpack: packing before every step changes no output (sort, merge, hash, in-place edits, SQL)" {
+    const src =
+        \\data a; length k $4 t $20; do i = 1 to 40; k = cats('k', mod(i * 7, 11)); t = catx(' ', 'text', i);
+        \\  x = ifn(mod(i, 5) = 0, .b, i / 3); output; end; run;
+        \\proc sort data=a(where=(i > 3)) out=s nodupkey dupout=dup; by k; run;
+        \\data m; if _n_ = 1 then set s(keep=t rename=(t=first)); set a(keep=k i x); run;
+        \\proc sort data=a(where=(i > 2)); by k i; run;
+        \\data j; merge a s(keep=k t rename=(t=first)); by k; run;
+        \\data a; modify a; if i = 9 then t = 'edited'; run;
+        \\data _null_; if 0 then set a; length nm $8; nm = 'ut';
+        \\  declare hash h(dataset: 'a', ordered: 'a'); h.defineKey('i'); h.defineData('i', 't'); h.defineDone();
+        \\  rc = h.output(dataset: 'o' || nm); run;
+        \\proc append base=out data=out(obs=2); run;
+        \\proc sql; create table q as select k, count(*) as n, sum(x) as sx from a group by k; update q set n = 0 where k = 'k1'; quit;
+        \\proc transpose data=s(obs=3) out=wide; var x; id k; run;
+        \\proc print data=s; run; proc print data=dup; run; proc print data=a; run; proc print data=out; run;
+        \\proc print data=q; run; proc print data=wide; run; proc print data=m; run; proc print data=j; run; proc contents data=out; run;
+    ;
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    defer row_limit = null;
+    var outs: [2][]const u8 = undefined;
+    for ([_]?usize{ null, 0 }, &outs) |limit, *text| {
+        row_limit = limit;
+        resetRcSignals();
+        var out: std.ArrayList(u8) = .empty;
+        var d = sas.diag.Diagnostics.init(a);
+        try interpret(a, &out, &d, src, null);
+        try std.testing.expect(!d.hasErrors());
+        text.* = out.items;
+    }
+    try std.testing.expect(std.mem.indexOf(u8, outs[0], "edited") != null);
+    try std.testing.expectEqualStrings(outs[0], outs[1]);
 }
